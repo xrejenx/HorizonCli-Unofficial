@@ -1,40 +1,35 @@
 #!/usr/bin/env bash
-# setup.sh v3 — SH-ONLY mode. No pwsh. Ever.
+# setup.sh — HorizonCLI Installer (Linux, .sh-only, no pwsh)
 set -euo pipefail
 
 echo "========================================================"
-echo "  HorizonCLI Setup (Linux) — SH MODE v3"
+echo "  HorizonCLI Setup (Linux)"
 echo "========================================================"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 LINUX_DIR="$SCRIPT_DIR/linux"
-WIN_DIR="$SCRIPT_DIR/windows"
 
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 XDG_BIN_HOME="$HOME/.local/bin"
 CONF_DIR="$XDG_CONFIG_HOME/horizon-cli"
 CONF_FILE="$CONF_DIR/path.conf"
+FISH_DIR="$XDG_CONFIG_HOME/fish"
 PROG="horizon-launcher"
 
-# ---------- 0. Find the .sh (refuse to continue without it) ----------
+# ---------- 0. Find the .sh (mandatory) ----------
 SCRIPT_SRC=""
 for c in "$LINUX_DIR/horizon-cli.sh" "$SCRIPT_DIR/horizon-cli.sh"; do
     [ -f "$c" ] && { SCRIPT_SRC="$c"; break; }
 done
-if [ -z "$SCRIPT_SRC" ]; then
-    echo "[FAIL] linux/horizon-cli.sh not found."
-    echo "       Looked in: $LINUX_DIR/horizon-cli.sh"
-    echo "                 $SCRIPT_DIR/horizon-cli.sh"
-    exit 1
-fi
+[ -z "$SCRIPT_SRC" ] && { echo "[FAIL] linux/horizon-cli.sh not found"; exit 1; }
 echo "[ OK ] Script source: $SCRIPT_SRC"
 
 ICON_SRC="$SCRIPT_DIR/icon/horizontui.png"
-[ -f "$ICON_SRC" ] || ICON_SRC="$WIN_DIR/icon/horizontui.png"
+[ -f "$ICON_SRC" ] || ICON_SRC="$SCRIPT_DIR/windows/icon/horizontui.png"
 
-# ---------- 1. Nuke old installs (this is what keeps biting you) ----------
-echo "[..] Cleaning old HorizonCLI leftovers..."
+# ---------- 1. Nuke EVERY possible old install ----------
+echo "[..] Cleaning old installs..."
 
 clean_rc() {
     local rc="$1" tmp
@@ -44,28 +39,33 @@ clean_rc() {
         BEGIN{skip=0;infn=0;inbsh=0}
         /# >>> horizon-cli setup >>>/ {skip=1;next}
         /# <<< horizon-cli setup <<</ {skip=0;next}
-        skip {next}
-        /^[[:space:]]*function[[:space:]]+(horizon-cli|HorizonCli|horizonlauncher)[[:space:]]*$/ {infn=1;next}
-        infn { if ($0 ~ /^[[:space:]]*end[[:space:]]*$/) infn=0; next }
-        /^(horizon-cli|HorizonCli|horizonlauncher)[[:space:]]*\(\)[[:space:]]*\{/ {inbsh=1;next}
-        inbsh { if ($0 ~ /^}/) inbsh=0; next }
-        /pwsh.*horizon-cli\.ps1/ {next}
-        /^[[:space:]]*alias[[:space:]]+(horizon-cli|HorizonCli|horizonlauncher)=/ {next}
+        skip{next}
+        /^[[:space:]]*function[[:space:]]+(horizon-cli|HorizonCli|horizonlauncher)([[:space:]]|$)/ {infn=1;next}
+        infn{if($0~/^[[:space:]]*end[[:space:]]*$/){infn=0};next}
+        /^(horizon-cli|HorizonCli|horizonlauncher)[[:space:]]*\(\)[[:space:]]*\{/{inbsh=1;next}
+        inbsh{if($0~/^}/){inbsh=0};next}
+        /pwsh.*horizon-cli\.ps1/{next}
+        /^[[:space:]]*(alias|abbr)[[:space:]]+(horizon-cli|HorizonCli|horizonlauncher)([[:space:]]|=)/ {next}
         {print}
     ' "$rc" > "$tmp"
-    if ! cmp -s "$rc" "$tmp"; then
-        mv "$tmp" "$rc"
-        echo "  [OK] Cleaned $rc"
-    else
-        rm -f "$tmp"
-    fi
+    if ! cmp -s "$rc" "$tmp"; then mv "$tmp" "$rc"; echo "  [OK] Cleaned $rc"
+    else rm -f "$tmp"; fi
 }
-clean_rc "$XDG_CONFIG_HOME/fish/config.fish"
+
+clean_rc "$FISH_DIR/config.fish"
+[ -d "$FISH_DIR/conf.d" ] && for f in "$FISH_DIR"/conf.d/*.fish; do [ -f "$f" ] && clean_rc "$f"; done
+
+# Kill autoload function files (these are the sneaky ones that shadow bins)
+rm -f "$FISH_DIR/functions/horizon-cli.fish" \
+      "$FISH_DIR/functions/HorizonCli.fish" \
+      "$FISH_DIR/functions/horizonlauncher.fish" 2>/dev/null \
+    && echo "  [OK] Removed stale fish autoload functions" || true
+
 clean_rc "$HOME/.zshrc"
 clean_rc "$HOME/.bashrc"
 
-rm -f "$XDG_BIN_HOME/horizon-cli" "$XDG_BIN_HOME/HorizonCli" 2>/dev/null \
-    && echo "  [OK] Removed old ~/.local/bin launchers" || true
+rm -f "$XDG_BIN_HOME/horizon-cli" "$XDG_BIN_HOME/HorizonCli" 2>/dev/null && \
+    echo "  [OK] Removed old ~/.local/bin entries" || true
 rm -f "$XDG_DATA_HOME/applications/HorizonCLI.desktop" \
       "$XDG_DATA_HOME/applications/HorizonCli.desktop" 2>/dev/null || true
 rm -f "$HOME/Desktop/HorizonCLI.desktop" \
@@ -83,7 +83,6 @@ find_prog() {
 
 HORIZON_DIR=""
 echo "[..] Searching for horizon-launcher..."
-
 if [ -f "$CONF_FILE" ]; then
     cached="$(tr -d '\r\n' < "$CONF_FILE")"
     [ -n "$cached" ] && HORIZON_DIR="$(find_prog "$cached" || true)"
@@ -99,7 +98,7 @@ if [ -z "$HORIZON_DIR" ]; then
         [ -d "$base" ] || continue
         count=0
         while IFS= read -r hit; do
-            found+=("$hit"); count=$((count + 1))
+            found+=("$hit"); count=$((count+1))
             [ "$count" -ge 5 ] && break
         done < <(find "$base" -maxdepth 5 -type f \
             \( -name 'horizon-launcher' -o -name 'horizon-launcher.sh' \
@@ -107,7 +106,6 @@ if [ -z "$HORIZON_DIR" ]; then
                -o -name 'horizon-launcher.bat' -o -name 'horizon-launcher.ps1' \) 2>/dev/null)
         [ "${#found[@]}" -gt 0 ] && break
     done
-
     if   [ "${#found[@]}" -eq 1 ]; then HORIZON_DIR="$(dirname -- "${found[0]}")"
     elif [ "${#found[@]}" -gt 1 ]; then
         echo "Multiple found:"
@@ -123,25 +121,17 @@ while [ -z "$HORIZON_DIR" ]; do
     read -r -p "Enter path to horizon-launcher or its folder: " inp || exit 1
     [ -z "$inp" ] && exit 1
     inp="${inp%\"}"; inp="${inp#\"}"; inp="${inp%\'}"; inp="${inp#\'}"
-    case "$inp" in
-        "~")   inp="$HOME" ;;
-        "~/"*) inp="$HOME/${inp#\~/}" ;;
-    esac
+    case "$inp" in "~") inp="$HOME" ;; "~/"*) inp="$HOME/${inp#\~/}" ;; esac
     if [ -f "$inp" ]; then
-        case "$(basename -- "$inp")" in
-            horizon-launcher*) HORIZON_DIR="$(dirname -- "$(realpath -- "$inp")")" ;;
-        esac
-    elif [ -d "$inp" ] && d="$(find_prog "$inp")"; then
-        HORIZON_DIR="$d"
-    fi
+        case "$(basename -- "$inp")" in horizon-launcher*) HORIZON_DIR="$(dirname -- "$(realpath -- "$inp")")" ;; esac
+    elif [ -d "$inp" ] && d="$(find_prog "$inp")"; then HORIZON_DIR="$d"; fi
     [ -z "$HORIZON_DIR" ] && echo "[FAIL] Invalid path."
 done
 
-echo "[ OK ] Target Horizon folder: $HORIZON_DIR"
-mkdir -p "$CONF_DIR"
-printf '%s' "$HORIZON_DIR" > "$CONF_FILE"
+echo "[ OK ] Target: $HORIZON_DIR"
+mkdir -p "$CONF_DIR"; printf '%s' "$HORIZON_DIR" > "$CONF_FILE"
 
-# ---------- 3. Install the .sh ----------
+# ---------- 3. Install .sh ----------
 DEST_DIR="$HORIZON_DIR/xrejenx/horizon/tui"
 mkdir -p "$DEST_DIR"
 DEST_SCRIPT="$DEST_DIR/horizon-cli.sh"
@@ -158,16 +148,17 @@ if [ -f "$ICON_SRC" ]; then
     echo "[ OK ] Icon: $ICON_PATH"
 fi
 
-# ---------- 5. Wrapper at ~/.local/bin/HorizonCli ----------
+# ---------- 5. Bin wrappers (THE ONLY entry points) ----------
 mkdir -p "$XDG_BIN_HOME"
-WRAPPER="$XDG_BIN_HOME/HorizonCli"
+WRAPPER="$XDG_BIN_HOME/horizon-cli"
 cat > "$WRAPPER" <<EOF
 #!/usr/bin/env bash
+# HorizonCli wrapper — installed by setup.sh
 exec "$DEST_SCRIPT" "\$@"
 EOF
 chmod +x "$WRAPPER"
-ln -sf HorizonCli "$XDG_BIN_HOME/horizon-cli"
-echo "[ OK ] Launcher: $WRAPPER  (+ horizon-cli symlink)"
+ln -sf horizon-cli "$XDG_BIN_HOME/HorizonCli"
+echo "[ OK ] Binaries: $WRAPPER (+ HorizonCli symlink)"
 
 # ---------- 6. App menu ----------
 APPS_DIR="$XDG_DATA_HOME/applications"
@@ -198,14 +189,14 @@ if [ -d "$HOME/Desktop" ]; then
     echo "[ OK ] Desktop: $DS"
 fi
 
-# ---------- 8. Shell integration ----------
+# ---------- 8. Ensure ~/.local/bin is on PATH for the chosen shell ----------
 chosen=""
 command -v fish >/dev/null 2>&1 && chosen="fish"
 [ -z "$chosen" ] && command -v zsh >/dev/null 2>&1 && chosen="zsh"
 [ -z "$chosen" ] && command -v bash >/dev/null 2>&1 && chosen="bash"
 
 if [ -z "$chosen" ]; then
-    echo "No shell detected. Use which?"
+    echo "No shell detected. Which do you use?"
     echo "  [1] bash  [2] fish  [3] zsh  [4] skip"
     read -r -p "Select [1-4, default=1]: " sc || sc=1
     case "${sc:-1}" in
@@ -213,57 +204,80 @@ if [ -z "$chosen" ]; then
     esac
 fi
 
-append_block() {
-    local rc="$1" body="$2"
-    touch "$rc"
-    {
-        echo ""
-        echo "# >>> horizon-cli setup >>>"
-        printf '%s\n' "$body"
-        echo "# <<< horizon-cli setup <<<"
-    } >> "$rc"
-}
-
 if [ -n "$chosen" ]; then
-    echo "[ OK ] Shell integration: $chosen"
+    echo "[ OK ] Shell detected: $chosen"
     case "$chosen" in
         fish)
-            FISH_RC="$XDG_CONFIG_HOME/fish/config.fish"
-            mkdir -p "$(dirname -- "$FISH_RC")"
-            append_block "$FISH_RC" "function HorizonCli
-    $WRAPPER \$argv
-end
-alias horizon-cli='HorizonCli'"
-            echo "      → source $FISH_RC"
+            FISH_CONF="$FISH_DIR/config.fish"
+            mkdir -p "$(dirname -- "$FISH_CONF")"
+            touch "$FISH_CONF"
+            if ! grep -qF 'fish_add_path "$HOME/.local/bin"' "$FISH_CONF" 2>/dev/null \
+               && ! grep -qF '.local/bin' "$FISH_CONF" 2>/dev/null; then
+                {
+                    echo ""
+                    echo "# >>> horizon-cli setup >>>"
+                    echo "# Ensure ~/.local/bin is on PATH (HorizonCli lives there)"
+                    echo 'fish_add_path "$HOME/.local/bin"'
+                    echo "# <<< horizon-cli setup <<<"
+                } >> "$FISH_CONF"
+                echo "      Added ~/.local/bin to fish PATH"
+            else
+                echo "      ~/.local/bin already reachable in fish"
+            fi
             ;;
         zsh)
-            append_block "$HOME/.zshrc" "HorizonCli() {
-    \"$WRAPPER\" \"\$@\"
-}
-alias horizon-cli='HorizonCli'"
-            echo "      → source ~/.zshrc"
+            if ! grep -qF '.local/bin' "$HOME/.zshrc" 2>/dev/null; then
+                {
+                    echo ""
+                    echo "# >>> horizon-cli setup >>>"
+                    echo 'export PATH="$HOME/.local/bin:$PATH"'
+                    echo "# <<< horizon-cli setup <<<"
+                } >> "$HOME/.zshrc"
+                echo "      Added ~/.local/bin to ~/.zshrc"
+            fi
             ;;
         bash)
-            append_block "$HOME/.bashrc" "HorizonCli() {
-    \"$WRAPPER\" \"\$@\"
-}
-alias horizon-cli='HorizonCli'"
-            echo "      → source ~/.bashrc"
+            if ! grep -qF '.local/bin' "$HOME/.bashrc" 2>/dev/null; then
+                {
+                    echo ""
+                    echo "# >>> horizon-cli setup >>>"
+                    echo 'export PATH="$HOME/.local/bin:$PATH"'
+                    echo "# <<< horizon-cli setup <<<"
+                } >> "$HOME/.bashrc"
+                echo "      Added ~/.local/bin to ~/.bashrc"
+            fi
             ;;
     esac
 fi
 
-# ---------- 9. Verify ----------
+# ---------- 9. Final verification ----------
 echo ""
 echo "[..] Verification:"
-grep -c 'pwsh' "$XDG_CONFIG_HOME/fish/config.fish" 2>/dev/null | \
-    awk '{print "      fish config pwsh references: " $1}'
-[ -x "$WRAPPER" ] && echo "      wrapper executable: yes" || echo "      wrapper executable: NO"
-[ -f "$DEST_SCRIPT" ] && echo "      script installed:   yes" || echo "      script installed:   NO"
+grep -c 'pwsh' "$FISH_DIR/config.fish" 2>/dev/null | \
+    awk '{print "      fish config pwsh refs: " $1}'
+[ -f "$FISH_DIR/functions/horizon-cli.fish" ] && \
+    echo "      [WARN] functions/horizon-cli.fish still exists!" || \
+    echo "      no stale fish autoload function"
+[ -x "$WRAPPER" ] && echo "      wrapper executable:   yes" || echo "      wrapper executable:   NO"
+[ -f "$DEST_SCRIPT" ] && echo "      script installed:     yes" || echo "      script installed:     NO"
 
 echo ""
 echo "========================================================"
-echo "  Done. Activate NOW in your current terminal:"
-echo "    source ~/.config/fish/config.fish"
-echo "  Then run:  HorizonCli    (or: horizon-cli)"
+echo "  HorizonCLI installed successfully!"
 echo "========================================================"
+echo ""
+echo "⚠  IMPORTANT — your CURRENT shell still has the OLD"
+echo "   cached function in memory. Fix it with ONE of these:"
+echo ""
+case "$chosen" in
+    fish)
+        echo "   fish  →  functions -e horizon-cli; functions -e HorizonCli"
+        echo "            (no restart needed, works immediately)"
+        echo "   or    →  exec fish"
+        ;;
+    zsh)  echo "   zsh   →  source ~/.zshrc    (or exec zsh)" ;;
+    bash) echo "   bash  →  source ~/.bashrc   (or exec bash)" ;;
+esac
+echo ""
+echo "   Then run:   horizon-cli    or    HorizonCli"
+echo ""

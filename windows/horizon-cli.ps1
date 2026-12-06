@@ -64,7 +64,7 @@ $script:UPDATE_API        = "https://api.github.com/repos/$($script:CLI_REPO)"
 $script:HORIZON_DL_URL    = "https://playhorizon.dev/download"
 
 # ─────────────────────────────────────────────────────────────
-# Colors (ASCII safe, works in PS 5.1 and 7)
+# Colors
 # ─────────────────────────────────────────────────────────────
 $esc = [char]27
 $script:RED    = "$esc[0;31m"
@@ -83,20 +83,12 @@ function Ok   { param([string]$Message) Write-Host "${script:GREEN}[ OK ]${scrip
 function Warn { param([string]$Message) Write-Host "${script:YELLOW}[WARN]${script:NC} $Message" }
 function Fail { param([string]$Message) Write-Host "${script:RED}[FAIL]${script:NC} $Message" -ForegroundColor Red }
 
-# ─────────────────────────────────────────────────────────────
-# Screen clear
-# ─────────────────────────────────────────────────────────────
 function Clear-Screen {
     try { [Console]::Write("$esc[3J$esc[H$esc[2J") }
     catch { [Console]::Clear() }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Dependencies
-# ─────────────────────────────────────────────────────────────
-function Test-Dependencies {
-    return $true
-}
+function Test-Dependencies { return $true }
 
 # ─────────────────────────────────────────────────────────────
 # GUI save-as dialog
@@ -256,9 +248,6 @@ function Find-Launcher {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Launcher context display
-# ─────────────────────────────────────────────────────────────
 function Write-LauncherContext {
     param([switch]$Compact)
     if ($Compact) {
@@ -279,9 +268,6 @@ function Write-LauncherContext {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Launcher version (from horizon-launcher --version / -V)
-# ─────────────────────────────────────────────────────────────
 function Get-LauncherVersion {
     $script:LAUNCHER_VERSION = ""
     if (-not $script:HORIZON_EXE -or -not (Test-Path -LiteralPath $script:HORIZON_EXE -PathType Leaf)) {
@@ -304,9 +290,6 @@ function Get-LauncherVersion {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Version helpers
-# ─────────────────────────────────────────────────────────────
 function Compare-Versions {
     param([string]$Current, [string]$Remote)
     try {
@@ -342,9 +325,6 @@ function Get-RemoteTuiVersion {
     return $null
 }
 
-# ─────────────────────────────────────────────────────────────
-# File-identity helper (SHA256)
-# ─────────────────────────────────────────────────────────────
 function Test-SameFile {
     param([string]$Path1, [string]$Path2)
     if (-not (Test-Path -LiteralPath $Path1 -PathType Leaf)) { return $false }
@@ -357,7 +337,7 @@ function Test-SameFile {
 }
 
 # ─────────────────────────────────────────────────────────────
-# TUI auto-update (GitHub releases / tags)
+# TUI auto-update
 # ─────────────────────────────────────────────────────────────
 function Test-TuiUpdate {
     param([switch]$Force)
@@ -373,7 +353,6 @@ function Test-TuiUpdate {
 
     Write-Host "${script:CYAN}Updating Horizon TUI from '$($script:CLI_VERSION)' -> '$remote'...${script:NC}"
 
-    # Asset naming follows the release layout: Horizon-tui-<version>.zip
     $zipUrl = "https://github.com/$($script:CLI_REPO)/releases/download/v$remote/Horizon-tui-$remote.zip"
     $tmp = Join-Path $env:TEMP "horizon-tui-update-$(Get-Random)"
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
@@ -411,70 +390,47 @@ function Test-TuiUpdate {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Horizon launcher auto-update (playhorizon.dev/download)
+# Horizon launcher auto-update (VERSION-BASED via launcher CLI)
 # ─────────────────────────────────────────────────────────────
 function Update-HorizonLauncher {
     Write-Host "${script:CYAN}Checking for Horizon launcher update...${script:NC}"
 
-    $tmp = Join-Path $env:TEMP "horizon-launcher-dl-$(Get-Random)"
-    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    $checkJson = Invoke-HzSilent update --check --json
+    if ([string]::IsNullOrWhiteSpace($checkJson)) {
+        Write-Host "${script:YELLOW}Could not query launcher update status.${script:NC}"
+        return
+    }
+
+    $currentVer = ""
+    $remoteVer  = ""
 
     try {
-        $dl = Join-Path $tmp "horizon-dl"
-        try {
-            Invoke-WebRequest -Uri $script:HORIZON_DL_URL -OutFile $dl -UseBasicParsing -ErrorAction Stop
-        } catch {
-            Write-Host "${script:YELLOW}Could not download Horizon launcher.${script:NC}"
-            return
+        $obj = $checkJson | ConvertFrom-Json -ErrorAction Stop
+        if ($obj.PSObject.Properties.Name -contains 'launcher_version' -and $obj.launcher_version) {
+            $currentVer = "$($obj.launcher_version)"
         }
-
-        $bytes = [System.IO.File]::ReadAllBytes($dl)
-        $isGzip = ($bytes.Length -ge 2 -and $bytes[0] -eq 0x1F -and $bytes[1] -eq 0x8B)
-        $isZip  = ($bytes.Length -ge 4 -and $bytes[0] -eq 0x50 -and $bytes[1] -eq 0x4B)
-        $isExe  = ($bytes.Length -ge 2 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A)
-
-        if ($isGzip) {
-            $tarPath = Join-Path $tmp "horizon.tar.gz"
-            Move-Item -LiteralPath $dl -Destination $tarPath -Force
-            & tar -xzf $tarPath -C $tmp
-            $newBin = Get-ChildItem -Path $tmp -Filter "horizon-launcher*" -File -Recurse |
-                      Where-Object { $_.Extension -notin '.gz', '.tar' } | Select-Object -First 1
-            if ($newBin) {
-                if (Test-SameFile $newBin.FullName $script:HORIZON_EXE) {
-                    Write-Host "${script:GREEN}Horizon launcher already up-to-date (identical binary). Skipping.${script:NC}"
-                    return
-                }
-                Copy-Item -LiteralPath $newBin.FullName -Destination $script:HORIZON_EXE -Force
-                Write-Host "${script:GREEN}Horizon launcher updated.${script:NC}"
-            } else {
-                Write-Host "${script:YELLOW}Could not find horizon-launcher inside tar.${script:NC}"
-            }
-        } elseif ($isZip) {
-            $zipPath = Join-Path $tmp "horizon.zip"
-            Move-Item -LiteralPath $dl -Destination $zipPath -Force
-            Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
-            $newExe = Get-ChildItem -Path $tmp -Filter "horizon-launcher*" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($newExe) {
-                if (Test-SameFile $newExe.FullName $script:HORIZON_EXE) {
-                    Write-Host "${script:GREEN}Horizon launcher already up-to-date (identical binary). Skipping.${script:NC}"
-                    return
-                }
-                Copy-Item -LiteralPath $newExe.FullName -Destination $script:HORIZON_EXE -Force
-                Write-Host "${script:GREEN}Horizon launcher updated.${script:NC}"
-            } else {
-                Write-Host "${script:YELLOW}Could not find horizon-launcher inside zip.${script:NC}"
-            }
-        } elseif ($isExe) {
-            Write-Host "${script:CYAN}Running Horizon launcher installer...${script:NC}"
-            $exePath = Join-Path $tmp "horizon-installer.exe"
-            Move-Item -LiteralPath $dl -Destination $exePath -Force
-            Start-Process -FilePath $exePath -Wait
-            Write-Host "${script:GREEN}Horizon launcher installer completed. Return to terminal.${script:NC}"
-        } else {
-            Write-Host "${script:YELLOW}Unknown launcher file type. Skipping.${script:NC}"
+        if ($obj.PSObject.Properties.Name -contains 'launcher_update' -and $obj.launcher_update) {
+            $remoteVer = "$($obj.launcher_update)"
         }
-    } finally {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Host "${script:YELLOW}Could not parse launcher update JSON.${script:NC}"
+        return
+    }
+
+    if ([string]::IsNullOrEmpty($remoteVer) -or $remoteVer -eq 'null') {
+        Write-Host "${script:GREEN}Horizon launcher is up-to-date ($currentVer).${script:NC}"
+        return
+    }
+
+    Write-Host "${script:CYAN}Updating Horizon launcher from $currentVer -> $remoteVer...${script:NC}"
+
+    Invoke-Hz update
+
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "${script:GREEN}Horizon launcher updated to $remoteVer.${script:NC}"
+        $script:LAUNCHER_VERSION = $remoteVer
+    } else {
+        Write-Host "${script:YELLOW}Launcher update command exited with code $LASTEXITCODE.${script:NC}"
     }
 }
 
@@ -581,9 +537,6 @@ function Invoke-HzSilent {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Version Selection UI
-# ─────────────────────────────────────────────────────────────
 function Fetch-AndSelectVersion {
     param([string]$Context = "manage")
 
@@ -609,7 +562,6 @@ function Fetch-AndSelectVersion {
 
     if ($installedV.Count -eq 0 -and $availableV.Count -eq 0) {
         Write-Host "${script:YELLOW}No versions found or failed to parse JSON output.${script:NC}"
-        Write-Host "${script:DIM}Tip: type 'where' from the login screen to check the exe/cwd and inspect $($script:HORIZON_LOG).${script:NC}"
         Start-Sleep -Seconds 2
         return $false
     }
@@ -624,9 +576,8 @@ function Fetch-AndSelectVersion {
 
         Write-Host "`n${script:BOLD}${script:CYAN}--- Installed ---${script:NC}"
         $iFiltered = @($installedV | Where-Object { [string]::IsNullOrEmpty($searchFilter) -or $_ -like "*$searchFilter*" })
-        if ($iFiltered.Count -eq 0) {
-            Write-Host "  (None)"
-        } else {
+        if ($iFiltered.Count -eq 0) { Write-Host "  (None)" }
+        else {
             for ($i = 0; $i -lt $iFiltered.Count; $i++) {
                 $tag = $iFiltered[$i]
                 if ($Context -eq "create" -and $tag -like 'native-*') {
@@ -639,9 +590,8 @@ function Fetch-AndSelectVersion {
 
         Write-Host "`n${script:BOLD}--- Available ---${script:NC}"
         $aFiltered = @($availableV | Where-Object { [string]::IsNullOrEmpty($searchFilter) -or $_ -like "*$searchFilter*" })
-        if ($aFiltered.Count -eq 0) {
-            Write-Host "  (None)"
-        } else {
+        if ($aFiltered.Count -eq 0) { Write-Host "  (None)" }
+        else {
             for ($i = 0; $i -lt $aFiltered.Count; $i++) {
                 $tag = $aFiltered[$i]
                 if ($Context -eq "create" -and $tag -like 'native-*') {
@@ -664,8 +614,7 @@ function Fetch-AndSelectVersion {
         if ([string]::IsNullOrEmpty($vCmd)) { continue }
 
         if ($vCmd -eq 'Exit' -or $vCmd -eq 'exit' -or $vCmd -eq '0' -or $vCmd -eq 'cancel') {
-            $script:SELECTED_VERSION = ""
-            break
+            $script:SELECTED_VERSION = ""; break
         } elseif ($vCmd -match '^sel\s+(.*)') {
             $cat = $Matches[1].ToLower()
             if ($cat -eq 'installed' -or $cat -eq 'install') { $currentCategory = 'installed' }
@@ -675,22 +624,19 @@ function Fetch-AndSelectVersion {
         } elseif ($vCmd -match '^search\s+(.*)') {
             $searchFilter = $Matches[1]
         } elseif ($vCmd -eq 'clear') {
-            $searchFilter = ""
-            $currentCategory = ""
+            $searchFilter = ""; $currentCategory = ""
         } elseif ($currentCategory) {
             $targetList = if ($currentCategory -eq 'installed') { $iFiltered } else { $aFiltered }
             if ($vCmd -match '^\d+$') {
                 $idx = [int]$vCmd - 1
                 if ($idx -ge 0 -and $idx -lt $targetList.Count) {
-                    $script:SELECTED_VERSION = $targetList[$idx]
-                    break
+                    $script:SELECTED_VERSION = $targetList[$idx]; break
                 } else {
                     Write-Host "${script:RED}Invalid number.${script:NC}"; Start-Sleep -Seconds 1
                 }
             } else {
                 if ($targetList -contains $vCmd) {
-                    $script:SELECTED_VERSION = $vCmd
-                    break
+                    $script:SELECTED_VERSION = $vCmd; break
                 } else {
                     Write-Host "${script:RED}Version not found.${script:NC}"; Start-Sleep -Seconds 1
                 }
@@ -703,9 +649,6 @@ function Fetch-AndSelectVersion {
     return $true
 }
 
-# ─────────────────────────────────────────────────────────────
-# Create Instance Wizard
-# ─────────────────────────────────────────────────────────────
 function Page-CreateInstance {
     while ($true) {
         Clear-Screen
@@ -730,9 +673,7 @@ function Page-CreateInstance {
         Write-Host "${script:BOLD}${script:CYAN}Instance Name: ${script:NC}" -NoNewline
         $instName = Read-Host
         if ([string]::IsNullOrWhiteSpace($instName)) {
-            Write-Host "Name cannot be empty."
-            Start-Sleep -Seconds 1
-            continue
+            Write-Host "Name cannot be empty."; Start-Sleep -Seconds 1; continue
         }
 
         $cliArgs = @("instance", "create", $instName)
@@ -768,9 +709,7 @@ function Page-CreateInstance {
                 if ([string]::IsNullOrEmpty($mcVer)) { $mcVer = "latest" }
                 $cliArgs += @("--minecraft", $mcVer, "--loader", $loader)
             } else {
-                Write-Host "Invalid loader."
-                Start-Sleep -Seconds 1
-                continue
+                Write-Host "Invalid loader."; Start-Sleep -Seconds 1; continue
             }
         }
 
@@ -781,7 +720,6 @@ function Page-CreateInstance {
         if ($typeChoice -eq '1' -and $script:SELECTED_VERSION) {
             Write-Host "${script:CYAN}Installing engine version '$($script:SELECTED_VERSION)' (if necessary)...${script:NC}"
             Invoke-Hz install $script:SELECTED_VERSION
-
             Write-Host "${script:CYAN}Setting instance '$instName' to version '$($script:SELECTED_VERSION)'...${script:NC}"
             Invoke-Hz instance version $instName $script:SELECTED_VERSION
         }
@@ -792,9 +730,6 @@ function Page-CreateInstance {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Versions Page (Management)
-# ─────────────────────────────────────────────────────────────
 function Page-Versions {
     $installedV = @()
     $availableV = @()
@@ -805,8 +740,7 @@ function Page-Versions {
         if ($needFetch) {
             $installedJson = Invoke-HzSilent versions --installed --json
             $allJson       = Invoke-HzSilent versions --json
-            $installedV = @()
-            $availableV = @()
+            $installedV = @(); $availableV = @()
 
             try {
                 $p = $installedJson | ConvertFrom-Json -ErrorAction Stop
@@ -821,7 +755,6 @@ function Page-Versions {
                     $availableV = @($p | Where-Object { $_.tag } | ForEach-Object { $_.tag })
                 }
             } catch { }
-
             $needFetch = $false
         }
 
@@ -834,18 +767,16 @@ function Page-Versions {
         $aFiltered = @($availableV | Where-Object { [string]::IsNullOrEmpty($searchFilter) -or $_ -like "*$searchFilter*" })
 
         Write-Host "`n${script:BOLD}${script:CYAN}--- Installed ---${script:NC}"
-        if ($iFiltered.Count -eq 0) {
-            Write-Host "  (None)"
-        } else {
+        if ($iFiltered.Count -eq 0) { Write-Host "  (None)" }
+        else {
             for ($i = 0; $i -lt $iFiltered.Count; $i++) {
                 Write-Host "  ${script:BOLD}[$($i+1)]${script:NC} ${script:YELLOW}$($iFiltered[$i])${script:NC} (Installed)"
             }
         }
 
         Write-Host "`n${script:BOLD}${script:GREEN}--- Available ---${script:NC}"
-        if ($aFiltered.Count -eq 0) {
-            Write-Host "  (None)"
-        } else {
+        if ($aFiltered.Count -eq 0) { Write-Host "  (None)" }
+        else {
             for ($i = 0; $i -lt $aFiltered.Count; $i++) {
                 Write-Host "  ${script:BOLD}[$($i+1)]${script:NC} ${script:YELLOW}$($aFiltered[$i])${script:NC} (Available)"
             }
@@ -932,9 +863,6 @@ function Page-Versions {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Edit Instance Menu
-# ─────────────────────────────────────────────────────────────
 function Page-EditInstance {
     while ($true) {
         Clear-Screen
@@ -1003,13 +931,13 @@ function Page-EditInstance {
                 Read-Host "Press Enter to continue..." | Out-Null
             }
             '5' {
-                Write-Host "${script:BOLD}${script:CYAN}Launch Command (e.g. --width 1920 --height 1080): ${script:NC}" -NoNewline
+                Write-Host "${script:BOLD}${script:CYAN}Launch Command: ${script:NC}" -NoNewline
                 $launchCmd = Read-Host
                 Invoke-Hz instance launch $script:SELECTED_INSTANCE @($launchCmd -split ' ' | Where-Object { $_ })
                 Read-Host "Press Enter to continue..." | Out-Null
             }
             '6' {
-                Write-Host "${script:BOLD}${script:CYAN}Java Arguments (e.g. -Xmx4G -Xms2G): ${script:NC}" -NoNewline
+                Write-Host "${script:BOLD}${script:CYAN}Java Arguments: ${script:NC}" -NoNewline
                 $javaArgs = Read-Host
                 Invoke-Hz instance java $script:SELECTED_INSTANCE @($javaArgs -split ' ' | Where-Object { $_ })
                 Read-Host "Press Enter to continue..." | Out-Null
@@ -1032,17 +960,11 @@ function Page-EditInstance {
                 }
             }
             { $_ -in 'Exit','exit','0' } { return }
-            default {
-                Write-Host "${script:RED}Invalid option.${script:NC}"
-                Start-Sleep -Seconds 1
-            }
+            default { Write-Host "${script:RED}Invalid option.${script:NC}"; Start-Sleep -Seconds 1 }
         }
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Instance Menu
-# ─────────────────────────────────────────────────────────────
 function Page-InstanceMenu {
     while ($true) {
         Clear-Screen
@@ -1065,11 +987,8 @@ function Page-InstanceMenu {
         Write-Host "  ${script:YELLOW}Exit (e)${script:NC}         - Return to main menu"
         Write-Host "------------------------------------------------------------------"
         Write-Host "${script:BOLD}Tabs:${script:NC}"
-        if ($script:IS_JAVA_INSTANCE) {
-            Write-Host "  ${script:DIM}1) Installed mods${script:NC}"
-        } else {
-            Write-Host "  ${script:CYAN}1) Installed mods${script:NC}"
-        }
+        if ($script:IS_JAVA_INSTANCE) { Write-Host "  ${script:DIM}1) Installed mods${script:NC}" }
+        else                          { Write-Host "  ${script:CYAN}1) Installed mods${script:NC}" }
         Write-Host "  ${script:CYAN}2) Worlds${script:NC}"
         Write-Host "  ${script:CYAN}3) Saved servers${script:NC}"
         Write-Host "  ${script:CYAN}4) Resource packs${script:NC}"
@@ -1093,55 +1012,38 @@ function Page-InstanceMenu {
                 if ($script:IS_JAVA_INSTANCE) { Write-Host "Not available for Java instances."; Start-Sleep -Seconds 1; continue }
                 Clear-Screen
                 Write-Host "${script:BOLD}Prepare Instance: $($script:SELECTED_INSTANCE)${script:NC}"
-
                 $javaInstId = "vanilla-26-3"
                 $instOutput = Invoke-HzSilent instance list
-
                 if ($instOutput -notmatch [regex]::Escape("($javaInstId)")) {
                     Write-Host "${script:YELLOW}Vanilla 26.3 (Java) instance not found. Creating it now...${script:NC}"
                     Invoke-Hz instance create "Vanilla 26.3" --minecraft "26.3"
-                    Write-Host "${script:GREEN}Instance created successfully.${script:NC}"
                 } else {
                     Write-Host "${script:GREEN}Found existing Vanilla 26.3 (Java) instance.${script:NC}"
                 }
-
                 $javaPath = Join-Path $env:LOCALAPPDATA "horizon\instances\$javaInstId"
-
                 $instLine = ($instOutput -split "`n" | Where-Object { $_ -like "*($($script:SELECTED_INSTANCE))*" }) -join "`n"
                 $instVersion = ""
                 if ($instLine -match '\b(v[0-9]+\.|nightly-|native-)\S+') {
                     $instVersion = $Matches[0]
                 }
-
                 if (Test-Path -LiteralPath $javaPath -PathType Container) {
                     Write-Host "${script:CYAN}Preparing engine assets using assets from $javaPath...${script:NC}"
-                    if ($instVersion) {
-                        Invoke-Hz prepare --version $instVersion --minecraft $javaPath
-                    } else {
-                        Invoke-Hz prepare --minecraft $javaPath
-                    }
+                    if ($instVersion) { Invoke-Hz prepare --version $instVersion --minecraft $javaPath }
+                    else              { Invoke-Hz prepare --minecraft $javaPath }
                 } else {
-                    Write-Host "${script:RED}Warning: Instance folder at $javaPath not found. Falling back to Mojang download.${script:NC}"
-                    if ($instVersion) {
-                        Invoke-Hz prepare --version $instVersion --download
-                    } else {
-                        Invoke-Hz prepare --download
-                    }
+                    Write-Host "${script:RED}Warning: Instance folder not found. Falling back to Mojang download.${script:NC}"
+                    if ($instVersion) { Invoke-Hz prepare --version $instVersion --download }
+                    else              { Invoke-Hz prepare --download }
                 }
-
                 Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return to the menu..." | Out-Null
+                Read-Host "Press Enter to return..." | Out-Null
             }
-            '^(edit|e)$' {
-                Page-EditInstance
-            }
+            '^(edit|e)$' { Page-EditInstance }
             '^(duplicate|d)$' {
                 Write-Host "${script:BOLD}${script:CYAN}Enter new name for duplicate: ${script:NC}" -NoNewline
                 $newName = Read-Host
                 if ($newName) {
-                    Write-Host "${script:CYAN}Duplicating...${script:NC}"
                     Invoke-Hz instance create $newName --copy $script:SELECTED_INSTANCE
-                    Write-Host "----------------------------------------------------------"
                     Read-Host "Press Enter to return..." | Out-Null
                 }
             }
@@ -1157,19 +1059,15 @@ function Page-InstanceMenu {
                 $doExport = $true
                 while ($doExport) {
                     Clear-Screen
-                    Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
                     Write-Host "${script:BOLD}${script:PURPLE}  Export Instance: $($script:SELECTED_INSTANCE)${script:NC}"
-                    Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
                     Write-Host "Select export format:"
-                    Write-Host "  ${script:CYAN}1)${script:NC} Modrinth Pack (.mrpack) - for sharing on Modrinth"
-                    Write-Host "  ${script:CYAN}2)${script:NC} Zip Archive (.zip)      - plain archive of the instance folder"
+                    Write-Host "  ${script:CYAN}1)${script:NC} Modrinth Pack (.mrpack)"
+                    Write-Host "  ${script:CYAN}2)${script:NC} Zip Archive (.zip)"
                     Write-Host "  ${script:RED}Exit)${script:NC} Cancel"
                     Write-Host "${script:BOLD}${script:CYAN}format> ${script:NC}" -NoNewline
                     $fc = Read-Host
 
-                    $ext = ""
-                    $filterLabel = ""
-                    $filterPattern = ""
+                    $ext = ""; $filterLabel = ""; $filterPattern = ""
                     switch ($fc) {
                         '1' { $ext = ".mrpack"; $filterLabel = "Modrinth Pack (*.mrpack)"; $filterPattern = "*.mrpack" }
                         '2' { $ext = ".zip";    $filterLabel = "Zip Archive (*.zip)";       $filterPattern = "*.zip" }
@@ -1182,19 +1080,15 @@ function Page-InstanceMenu {
                     $startDir = $env:USERPROFILE
                     $downloads = Join-Path $env:USERPROFILE "Downloads"
                     if (Test-Path -LiteralPath $downloads -PathType Container) { $startDir = $downloads }
-                    elseif ($env:XDG_DOWNLOAD_DIR -and (Test-Path -LiteralPath $env:XDG_DOWNLOAD_DIR -PathType Container)) { $startDir = $env:XDG_DOWNLOAD_DIR }
 
                     $safeName = $script:SELECTED_INSTANCE -replace '[^A-Za-z0-9._-]', '_'
                     $defaultOut = "$safeName$ext"
-
-                    Write-Host "${script:CYAN}Opening file dialog - choose where to save...${script:NC}"
                     $outFile = Show-GuiSaveFile -DefaultName $defaultOut -Title "Export $($script:SELECTED_INSTANCE)" -StartDir $startDir -FilterLabel $filterLabel -FilterPattern $filterPattern
 
                     if ([string]::IsNullOrEmpty($outFile)) {
                         Write-Host "${script:YELLOW}Export cancelled.${script:NC}"
                         $retry = Read-Host "Try a different format? [y/N]"
-                        if ($retry -match '^[Yy]$') { continue }
-                        break
+                        if ($retry -match '^[Yy]$') { continue } else { break }
                     }
 
                     if ($outFile -notmatch [regex]::Escape($ext) + '$') {
@@ -1206,9 +1100,8 @@ function Page-InstanceMenu {
                     }
 
                     $fmt = $ext.TrimStart('.')
-                    Write-Host "${script:CYAN}Exporting $($script:SELECTED_INSTANCE) -> $outFile (format: $fmt)...${script:NC}"
+                    Write-Host "${script:CYAN}Exporting to $outFile (format: $fmt)...${script:NC}"
                     Invoke-Hz instance export $script:SELECTED_INSTANCE --format $fmt --out $outFile
-                    Write-Host "----------------------------------------------------------"
                     Read-Host "Press Enter to return..." | Out-Null
                     break
                 }
@@ -1249,20 +1142,15 @@ function Page-InstanceMenu {
                 while ($true) {
                     Clear-Screen
                     Write-Host "${script:BOLD}-- Installed Mods ($($script:SELECTED_INSTANCE)) --${script:NC}"
-
                     $modsOutput = Invoke-HzSilent mods list --instance $script:SELECTED_INSTANCE
-                    $modLines = @()
-                    $modSlugs = @()
-
+                    $modLines = @(); $modSlugs = @()
                     foreach ($line in ($modsOutput -split "`n")) {
                         if ($line -and $line -notmatch '^\s' -and $line -notmatch '^No mods' -and $line -notmatch '^error') {
                             $modLines += $line
                         }
                     }
-
-                    if ($modLines.Count -eq 0) {
-                        Write-Host "  (No mods installed)"
-                    } else {
+                    if ($modLines.Count -eq 0) { Write-Host "  (No mods installed)" }
+                    else {
                         for ($i = 0; $i -lt $modLines.Count; $i++) {
                             $line = $modLines[$i]
                             if ($line -match '\((.*)\)') { $modSlugs += $Matches[1] }
@@ -1270,149 +1158,83 @@ function Page-InstanceMenu {
                             Write-Host "  ${script:BOLD}[$($i+1)]${script:NC} $line"
                         }
                     }
-
-                    $localFiles = @()
-                    if (Test-Path -LiteralPath $script:SELECTED_PATH -PathType Container) {
-                        $localFiles = @(Get-ChildItem -LiteralPath $script:SELECTED_PATH -Recurse -File -ErrorAction SilentlyContinue |
-                            Where-Object { $_.Extension -in '.hmod', '.hnmod', '.jar', '.wasm' } |
-                            ForEach-Object { $_.FullName.Substring($script:SELECTED_PATH.Length).TrimStart('\','/') })
-                    }
-
-                    if ($localFiles.Count -gt 0) {
-                        Write-Host "`n${script:YELLOW}Files in instance folder:${script:NC}"
-                        foreach ($f in $localFiles) {
-                            if ($modsOutput -notmatch [regex]::Escape($f)) {
-                                Write-Host "  ${script:GREEN}$f${script:NC}"
-                            }
-                        }
-                    }
                     Write-Host ""
-
                     Write-Host "------------------------------------------------------------------"
-                    Write-Host "${script:BOLD}Commands:${script:NC}"
-                    Write-Host "  ${script:CYAN}check (c)${script:NC}     - Check for updates for all mods"
-                    Write-Host "  ${script:CYAN}update all (ua)${script:NC}- Update all mods"
+                    Write-Host "  ${script:CYAN}check (c)${script:NC}     - Check for updates"
+                    Write-Host "  ${script:CYAN}update all (ua)${script:NC}- Update all"
                     Write-Host "  ${script:CYAN}update <id>${script:NC}   - Update a specific mod"
                     Write-Host "  ${script:RED}remove <id>${script:NC}   - Remove a mod"
-                    Write-Host "  ${script:PURPLE}build${script:NC}         - Compile native mods against a specific version"
-                    Write-Host "  ${script:PURPLE}rebuild (r)${script:NC}   - Compile native mods against current version"
-                    Write-Host "  ${script:YELLOW}Exit${script:NC}          - Return to instance menu"
+                    Write-Host "  ${script:PURPLE}build${script:NC}         - Compile native mods"
+                    Write-Host "  ${script:PURPLE}rebuild (r)${script:NC}   - Rebuild"
+                    Write-Host "  ${script:YELLOW}Exit${script:NC}          - Back"
                     Write-Host "${script:BOLD}${script:CYAN}mods> ${script:NC}" -NoNewline
                     $mCmd = Read-Host
                     if ([string]::IsNullOrEmpty($mCmd)) { continue }
 
                     if ($mCmd -in 'Exit','exit','q','0') { break }
                     elseif ($mCmd -in 'check','c') {
-                        Write-Host "${script:YELLOW}Checking for updates...${script:NC}"
                         Invoke-Hz mods update --check --instance $script:SELECTED_INSTANCE
                         Read-Host "Press Enter to continue..." | Out-Null
                     }
                     elseif ($mCmd -in 'update all','ua') {
-                        Write-Host "${script:YELLOW}Updating all mods...${script:NC}"
-                        Write-Host "${script:BOLD}${script:CYAN}Proceed with update? [y/N]: ${script:NC}" -NoNewline
-                        $uc = Read-Host
-                        if ($uc -match '^[Yy]$') {
-                            Invoke-Hz mods update --instance $script:SELECTED_INSTANCE
-                        }
+                        $uc = Read-Host "Proceed with update? [y/N]"
+                        if ($uc -match '^[Yy]$') { Invoke-Hz mods update --instance $script:SELECTED_INSTANCE }
                         Read-Host "Press Enter to continue..." | Out-Null
                     }
                     elseif ($mCmd -match '^update\s+(.*)') {
                         $target = $Matches[1]
-                        $resolved = ""
-                        if ($target -match '^\d+$') {
+                        $resolved = if ($target -match '^\d+$') {
                             $idx = [int]$target - 1
-                            if ($idx -ge 0 -and $idx -lt $modSlugs.Count) { $resolved = $modSlugs[$idx] }
-                        } else { $resolved = $target }
-                        if ($resolved) {
-                            Write-Host "Updating mod '$resolved'..."
-                            Invoke-Hz mods update $resolved --instance $script:SELECTED_INSTANCE
-                        } else { Write-Host "${script:RED}Invalid mod ID.${script:NC}" }
+                            if ($idx -ge 0 -and $idx -lt $modSlugs.Count) { $modSlugs[$idx] } else { "" }
+                        } else { $target }
+                        if ($resolved) { Invoke-Hz mods update $resolved --instance $script:SELECTED_INSTANCE }
                         Read-Host "Press Enter to continue..." | Out-Null
                     }
                     elseif ($mCmd -match '^remove\s+(.*)') {
                         $target = $Matches[1]
-                        $resolved = ""
-                        if ($target -match '^\d+$') {
+                        $resolved = if ($target -match '^\d+$') {
                             $idx = [int]$target - 1
-                            if ($idx -ge 0 -and $idx -lt $modSlugs.Count) { $resolved = $modSlugs[$idx] }
-                        } else { $resolved = $target }
-                        if ($resolved) {
-                            Write-Host "Removing mod '$resolved'..."
-                            Invoke-Hz mods remove $resolved --instance $script:SELECTED_INSTANCE
-                        } else { Write-Host "${script:RED}Invalid mod ID.${script:NC}" }
+                            if ($idx -ge 0 -and $idx -lt $modSlugs.Count) { $modSlugs[$idx] } else { "" }
+                        } else { $target }
+                        if ($resolved) { Invoke-Hz mods remove $resolved --instance $script:SELECTED_INSTANCE }
                         Read-Host "Press Enter to continue..." | Out-Null
                     }
                     elseif ($mCmd -eq 'build' -or $mCmd -eq 'rebuild' -or $mCmd -eq 'r') {
                         $bArgs = @("native-build", "--instance", $script:SELECTED_INSTANCE, "--trust-native-code")
                         if ($mCmd -eq 'build') {
                             Clear-Screen
-                            Write-Host "${script:BOLD}Build Options for $($script:SELECTED_INSTANCE):${script:NC}"
-                            Write-Host "  ${script:CYAN}1)${script:NC} Build on current installed version"
-                            Write-Host "  ${script:CYAN}2)${script:NC} Build on a specific installed version"
-                            Write-Host "  ${script:RED}Exit)${script:NC} Cancel"
-                            Write-Host "${script:BOLD}${script:CYAN}choice> ${script:NC}" -NoNewline
-                            $bOpt = Read-Host
+                            Write-Host "  ${script:CYAN}1)${script:NC} Current version"
+                            Write-Host "  ${script:CYAN}2)${script:NC} Specific version"
+                            $bOpt = Read-Host "choice"
                             if ($bOpt -in 'Exit','exit','0') { continue }
                             if ($bOpt -eq '2') {
-                                Write-Host "`n${script:CYAN}Installed base versions:${script:NC}"
                                 try {
                                     $parsed = (Invoke-HzSilent versions --installed --json) | ConvertFrom-Json
                                     @($parsed.installed) | Where-Object { $_ -notlike 'native-*' } | ForEach-Object -Begin { $n = 1 } -Process { Write-Host "  $n) $_"; $n++ }
                                 } catch { }
-                                Write-Host "${script:BOLD}${script:CYAN}Enter base version tag: ${script:NC}" -NoNewline
-                                $baseTag = Read-Host
+                                $baseTag = Read-Host "Enter base version tag"
                                 if ($baseTag) { $bArgs += @("--version", $baseTag) }
                             }
                         }
-                        Write-Host "${script:CYAN}Building native mods...${script:NC}"
                         $buildOut = Invoke-HzSilent @bArgs
                         Write-Host $buildOut
                         if ($buildOut -match '(native-[A-Za-z0-9-]+)') {
                             $newNativeTag = $Matches[1]
-                            Write-Host "${script:CYAN}Setting instance '$($script:SELECTED_INSTANCE)' to use the new build '$newNativeTag'...${script:NC}"
                             Invoke-Hz instance version $script:SELECTED_INSTANCE $newNativeTag
-                            Write-Host "${script:GREEN}Successfully built and selected native version '$newNativeTag'.${script:NC}"
-                        } else {
-                            Write-Host "${script:YELLOW}Build finished. (Launcher should have auto-selected the new version)${script:NC}"
+                            Write-Host "${script:GREEN}Built and selected $newNativeTag.${script:NC}"
                         }
                         Read-Host "Press Enter to continue..." | Out-Null
                     }
-                    else {
-                        Write-Host "${script:RED}Unknown command.${script:NC}"
-                        Start-Sleep -Seconds 1
-                    }
+                    else { Write-Host "Unknown command."; Start-Sleep -Seconds 1 }
                 }
             }
-            '^(2|worlds)$' {
-                Clear-Screen; Write-Host "${script:BOLD}-- Worlds --${script:NC}"; Invoke-Hz worlds list --instance $script:SELECTED_INSTANCE
-                Write-Host ""; Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^(3|servers)$' {
-                Clear-Screen; Write-Host "${script:BOLD}-- Saved Servers --${script:NC}"; Invoke-Hz multiplayer list --instance $script:SELECTED_INSTANCE
-                Write-Host ""; Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^(4|packs)$' {
-                Clear-Screen; Write-Host "${script:BOLD}-- Resource Packs --${script:NC}"; Invoke-Hz packs list --instance $script:SELECTED_INSTANCE
-                Write-Host ""; Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^(5|shaders)$' {
-                Clear-Screen; Write-Host "${script:BOLD}-- Shaders --${script:NC}"; Invoke-Hz packs list --instance $script:SELECTED_INSTANCE
-                Write-Host ""; Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^(6|screenshots)$' {
-                Clear-Screen; Write-Host "${script:BOLD}-- Screenshots --${script:NC}"; Invoke-Hz screenshots list --instance $script:SELECTED_INSTANCE
-                Write-Host ""; Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^(7|log)$' {
-                Clear-Screen; Write-Host "${script:BOLD}-- Log --${script:NC}"
-                Invoke-Hz logs $script:SELECTED_INSTANCE
-                if ($LASTEXITCODE -ne 0) { Invoke-Hz logs }
-                Write-Host ""; Read-Host "Press Enter to return..." | Out-Null
-            }
-            default {
-                Write-Host "Unknown command."
-                Start-Sleep -Seconds 1
-            }
+            '^(2|worlds)$'    { Clear-Screen; Invoke-Hz worlds list --instance $script:SELECTED_INSTANCE; Read-Host "Press Enter..." | Out-Null }
+            '^(3|servers)$'   { Clear-Screen; Invoke-Hz multiplayer list --instance $script:SELECTED_INSTANCE; Read-Host "Press Enter..." | Out-Null }
+            '^(4|packs)$'     { Clear-Screen; Invoke-Hz packs list --instance $script:SELECTED_INSTANCE; Read-Host "Press Enter..." | Out-Null }
+            '^(5|shaders)$'   { Clear-Screen; Invoke-Hz packs list --instance $script:SELECTED_INSTANCE; Read-Host "Press Enter..." | Out-Null }
+            '^(6|screenshots)$'{ Clear-Screen; Invoke-Hz screenshots list --instance $script:SELECTED_INSTANCE; Read-Host "Press Enter..." | Out-Null }
+            '^(7|log)$'       { Clear-Screen; Invoke-Hz logs $script:SELECTED_INSTANCE; if ($LASTEXITCODE -ne 0) { Invoke-Hz logs }; Read-Host "Press Enter..." | Out-Null }
+            default { Write-Host "Unknown command."; Start-Sleep -Seconds 1 }
         }
     }
 }
@@ -1427,10 +1249,7 @@ function Page-Instances {
         $instancesRaw = Invoke-HzSilent instance list
         if ([string]::IsNullOrEmpty($instancesRaw)) { $instancesRaw = Invoke-HzSilent instance }
 
-        $displayLines = @()
-        $instIds      = @()
-        $instPaths    = @()
-        $instJava     = @()
+        $displayLines = @(); $instIds = @(); $instPaths = @(); $instJava = @()
 
         foreach ($line in ($instancesRaw -split "`n")) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -1445,9 +1264,8 @@ function Page-Instances {
             }
         }
 
-        if ($displayLines.Count -eq 0) {
-            Write-Host "No instances found."
-        } else {
+        if ($displayLines.Count -eq 0) { Write-Host "No instances found." }
+        else {
             for ($i = 0; $i -lt $displayLines.Count; $i++) {
                 $line = $displayLines[$i].TrimStart()
                 Write-Host "  ${script:BOLD}${script:CYAN}$($i+1))${script:NC} $line"
@@ -1455,10 +1273,7 @@ function Page-Instances {
         }
 
         Write-Host ""
-        Write-Host "Type '${script:CYAN}sel <number>${script:NC}' or '${script:CYAN}sel <instance_name>${script:NC}' to select an instance."
-        Write-Host "Type '${script:CYAN}create${script:NC}' to open the Create Instance wizard."
-        Write-Host "Type '${script:CYAN}refresh (r)${script:NC}' to re-fetch."
-        Write-Host "Type ${script:YELLOW}Exit${script:NC} to log out and return to Login Screen."
+        Write-Host "  sel <number> | create | refresh (r) | Exit"
         Write-Host "------------------------------------------------------------------"
         Write-Host "${script:BOLD}${script:CYAN}instances> ${script:NC}" -NoNewline
         $cmd = Read-Host
@@ -1469,20 +1284,12 @@ function Page-Instances {
         elseif ($cmd -in 'refresh','r') { continue }
         elseif ($cmd -match '^sel\s+(.*)') { Select-Instance -Target $Matches[1] -Ids $instIds -Paths $instPaths -Javas $instJava }
         elseif ($cmd -match '^\d+$') { Select-Instance -Target $cmd -Ids $instIds -Paths $instPaths -Javas $instJava }
-        else {
-            Write-Host "${script:RED}Unknown command. Use 'sel <number>', 'create', or 'Exit'.${script:NC}"
-            Start-Sleep -Seconds 1
-        }
+        else { Write-Host "${script:RED}Unknown command.${script:NC}"; Start-Sleep -Seconds 1 }
     }
 }
 
 function Select-Instance {
-    param(
-        [string]$Target,
-        [string[]]$Ids,
-        [string[]]$Paths,
-        [bool[]]$Javas
-    )
+    param([string]$Target, [string[]]$Ids, [string[]]$Paths, [bool[]]$Javas)
     $selectedIdx = -1
     if ($Target -match '^\d+$') {
         $n = [int]$Target
@@ -1504,9 +1311,6 @@ function Select-Instance {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Server List Menu
-# ─────────────────────────────────────────────────────────────
 function Page-Servers {
     while ($true) {
         Clear-Screen
@@ -1515,10 +1319,7 @@ function Page-Servers {
         Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
 
         $serversJson = Invoke-HzSilent servers list --json
-
-        $srvNames   = @()
-        $srvRunning = @()
-        $parsed = $false
+        $srvNames = @(); $srvRunning = @(); $parsed = $false
 
         if ($serversJson -and $serversJson -notmatch 'error') {
             try {
@@ -1544,14 +1345,10 @@ function Page-Servers {
             $raw = Invoke-HzSilent servers list
             if ([string]::IsNullOrEmpty($raw)) { $raw = Invoke-HzSilent servers }
             Write-Host $raw
-            if ([string]::IsNullOrEmpty($raw)) { Write-Host "No servers found." }
         }
 
         Write-Host ""
-        Write-Host "Type '${script:CYAN}sel <number>${script:NC}' or '${script:CYAN}sel <name>${script:NC}' to select a server."
-        Write-Host "Type '${script:CYAN}create${script:NC}' to open the Create Server wizard."
-        Write-Host "Type '${script:CYAN}refresh (r)${script:NC}' to re-fetch."
-        Write-Host "Type ${script:YELLOW}Exit${script:NC} to return to Main Menu."
+        Write-Host "  sel <number> | create | refresh (r) | Exit"
         Write-Host "------------------------------------------------------------------"
         Write-Host "${script:BOLD}${script:CYAN}servers> ${script:NC}" -NoNewline
         $cmd = Read-Host
@@ -1563,9 +1360,8 @@ function Page-Servers {
         elseif ($cmd -match '^sel\s+(.*)') {
             $target = $Matches[1]
             $idx = -1
-            if ($target -match '^\d+$' -and [int]$target -ge 1 -and [int]$target -le $srvNames.Count) {
-                $idx = [int]$target - 1
-            } else {
+            if ($target -match '^\d+$' -and [int]$target -ge 1 -and [int]$target -le $srvNames.Count) { $idx = [int]$target - 1 }
+            else {
                 for ($i = 0; $i -lt $srvNames.Count; $i++) {
                     if ($srvNames[$i] -eq $target) { $idx = $i; break }
                 }
@@ -1573,28 +1369,18 @@ function Page-Servers {
             if ($idx -ge 0) {
                 $script:SELECTED_SERVER = $srvNames[$idx]
                 Page-ServerMenu
-            } else {
-                Write-Host "Server not found."
-                Start-Sleep -Seconds 2
-            }
+            } else { Write-Host "Server not found."; Start-Sleep -Seconds 2 }
         }
         elseif ($cmd -match '^\d+$' -and [int]$cmd -ge 1 -and [int]$cmd -le $srvNames.Count) {
             $script:SELECTED_SERVER = $srvNames[[int]$cmd - 1]
             Page-ServerMenu
-        } else {
-            Write-Host "Unknown command."
-            Start-Sleep -Seconds 1
-        }
+        } else { Write-Host "Unknown command."; Start-Sleep -Seconds 1 }
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Server Detail Menu
-# ─────────────────────────────────────────────────────────────
 function Page-ServerMenu {
     while ($true) {
         Clear-Screen
-
         $srvJson = Invoke-HzSilent servers list --json
         $isRunning = $false
         if ($srvJson -and $srvJson -notmatch 'error') {
@@ -1610,46 +1396,23 @@ function Page-ServerMenu {
         Write-Host "${script:BOLD}${script:PURPLE}  Server: ${script:WHITE}$($script:SELECTED_SERVER)${script:NC} $statusTag"
         Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
         Write-Host "${script:BOLD}Lifecycle:${script:NC}"
-        Write-Host "  ${script:CYAN}console${script:NC}       - Start in a new terminal (closing stops)"
-        Write-Host "  ${script:GREEN}start${script:NC}         - Start in the background"
-        Write-Host "  ${script:RED}stop${script:NC}          - Stop the server"
-        Write-Host "  ${script:YELLOW}restart${script:NC}       - Restart the server"
+        Write-Host "  console | start | stop | restart"
         Write-Host ""
-        Write-Host "${script:BOLD}Info & Console:${script:NC}"
-        Write-Host "  ${script:CYAN}status${script:NC}        - Show server status (TPS, players, RAM)"
-        Write-Host "  ${script:CYAN}cmd${script:NC}           - Send a single console command"
-        Write-Host "  ${script:CYAN}logs${script:NC}          - View logs"
-        Write-Host "  ${script:CYAN}logs -f${script:NC}       - Follow logs"
-        Write-Host "  ${script:CYAN}players${script:NC}       - List online players"
+        Write-Host "${script:BOLD}Info:${script:NC}"
+        Write-Host "  status | cmd | logs | logs -f | players"
         Write-Host ""
         Write-Host "${script:BOLD}Player Management:${script:NC}"
-        Write-Host "  ${script:CYAN}op${script:NC} / ${script:CYAN}deop${script:NC}       - Grant/revoke operator status"
-        Write-Host "  ${script:CYAN}whitelist${script:NC}     - Manage whitelist (on/off/list/add/remove)"
-        Write-Host "  ${script:RED}kick${script:NC} / ${script:RED}ban${script:NC}        - Kick or ban a player"
-        Write-Host "  ${script:GREEN}pardon${script:NC}        - Pardon a banned player"
-        Write-Host "  ${script:RED}ban-ip${script:NC} / ${script:GREEN}pardon-ip${script:NC} - IP ban management"
+        Write-Host "  op | deop | whitelist | kick | ban | pardon | ban-ip | pardon-ip"
         Write-Host ""
         Write-Host "${script:BOLD}Backups:${script:NC}"
-        Write-Host "  ${script:CYAN}backup${script:NC}        - Create a backup"
-        Write-Host "  ${script:CYAN}backups${script:NC}       - List backups"
-        Write-Host "  ${script:GREEN}restore${script:NC}       - Restore from a backup"
+        Write-Host "  backup | backups | restore"
         Write-Host ""
-        Write-Host "${script:BOLD}Config & Management:${script:NC}"
-        Write-Host "  ${script:CYAN}config${script:NC}        - View server config"
-        Write-Host "  ${script:CYAN}config set${script:NC}    - Set a config value"
-        Write-Host "  ${script:CYAN}panel${script:NC}         - Get a web panel login link"
-        Write-Host "  ${script:CYAN}update${script:NC}        - Update to latest release"
-        Write-Host "  ${script:YELLOW}rollback${script:NC}      - Roll back to previous release"
-        Write-Host "  ${script:CYAN}init${script:NC}          - Initialize server files"
-        Write-Host "  ${script:CYAN}service install${script:NC}- Start with computer boot"
-        Write-Host "  ${script:CYAN}setup${script:NC}         - Setup assets for servers"
+        Write-Host "${script:BOLD}Config:${script:NC}"
+        Write-Host "  config | config set | panel | update | rollback | init | service install | setup"
         Write-Host ""
         Write-Host "${script:BOLD}Other:${script:NC}"
-        Write-Host "  ${script:RED}delete${script:NC}        - Delete server completely (removes files)"
-        Write-Host "  ${script:YELLOW}forget${script:NC}        - Remove from list (folder stays)"
-        Write-Host "  ${script:YELLOW}Exit${script:NC}          - Return to server list"
+        Write-Host "  delete | forget | Exit"
         Write-Host "------------------------------------------------------------------"
-        Write-Host "${script:DIM}Full docs: https://playhorizon.dev/docs/hosting (section 5)${script:NC}"
         Write-Host "${script:BOLD}${script:CYAN}[$($script:SELECTED_SERVER)]> ${script:NC}" -NoNewline
         $cmd = Read-Host
         if ([string]::IsNullOrEmpty($cmd)) { continue }
@@ -1657,8 +1420,7 @@ function Page-ServerMenu {
         switch -regex ($cmd) {
             '^console$' {
                 if ($isRunning) {
-                    Write-Host "${script:RED}Server is already running in the background!${script:NC}"
-                    Write-Host "Use 'cmd' to send commands, or 'logs -f' to view console output."
+                    Write-Host "${script:RED}Server is already running.${script:NC}"
                     Read-Host "Press Enter to return..." | Out-Null
                     continue
                 }
@@ -1672,7 +1434,7 @@ Set-Location '$($script:HORIZON_DIR)'
 Write-Host 'Starting $($script:SELECTED_SERVER)...'
 & '$($script:HORIZON_EXE)' servers run '$($script:SELECTED_SERVER)' -- run
 Write-Host ''
-Write-Host 'Server stopped or terminal closed. Press Enter to close...'
+Write-Host 'Server stopped. Press Enter to close...'
 Read-Host | Out-Null
 "@ | Set-Content -LiteralPath $srvScript -Encoding UTF8
 
@@ -1692,234 +1454,61 @@ Read-Host | Out-Null
                     } catch { }
                 }
                 if (-not $launched) {
-                    try {
-                        if (Get-Command powershell -ErrorAction SilentlyContinue) {
-                            Start-Process powershell -ArgumentList "-NoExit", "-File", $srvScript
-                            $launched = $true
-                        }
-                    } catch { }
-                }
-                if (-not $launched) {
-                    Write-Host "${script:RED}No terminal emulator found. Falling back to background.${script:NC}"
-                    Invoke-Hz servers run $script:SELECTED_SERVER -- start
-                } else {
-                    Write-Host "Terminal launched."
+                    Start-Process powershell -ArgumentList "-NoExit", "-File", $srvScript
                 }
                 Start-Sleep -Seconds 2
             }
             '^start$' {
-                if ($isRunning) {
-                    Write-Host "${script:YELLOW}Server is already running.${script:NC}"
-                    Read-Host "Press Enter to return..." | Out-Null
-                    continue
-                }
-                Clear-Screen
-                Write-Host "Starting $($script:SELECTED_SERVER) in background..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- start
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
+                if ($isRunning) { Write-Host "${script:YELLOW}Already running.${script:NC}"; Read-Host "Press Enter..." | Out-Null; continue }
+                Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- start
+                Read-Host "Press Enter..." | Out-Null
             }
             '^stop$' {
-                if (-not $isRunning) {
-                    Write-Host "${script:YELLOW}Server is not running.${script:NC}"
-                    Read-Host "Press Enter to return..." | Out-Null
-                    continue
-                }
-                Clear-Screen
-                Write-Host "Stopping $($script:SELECTED_SERVER)..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- stop
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
+                if (-not $isRunning) { Write-Host "${script:YELLOW}Not running.${script:NC}"; Read-Host "Press Enter..." | Out-Null; continue }
+                Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- stop
+                Read-Host "Press Enter..." | Out-Null
             }
-            '^restart$' {
-                Clear-Screen
-                Write-Host "Restarting $($script:SELECTED_SERVER)..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- restart
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^status$' {
-                Clear-Screen
-                Write-Host "${script:BOLD}Status for $($script:SELECTED_SERVER):${script:NC}"
-                Invoke-Hz servers run $script:SELECTED_SERVER -- status
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
+            '^restart$' { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- restart; Read-Host "Press Enter..." | Out-Null }
+            '^status$'  { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- status;  Read-Host "Press Enter..." | Out-Null }
             '^cmd$' {
-                Write-Host "${script:BOLD}${script:CYAN}Enter console command: ${script:NC}" -NoNewline
-                $srvCmd = Read-Host
+                $srvCmd = Read-Host "Enter console command"
                 if ($srvCmd) { Invoke-Hz servers run $script:SELECTED_SERVER -- cmd $srvCmd }
-                Read-Host "Press Enter to return..." | Out-Null
+                Read-Host "Press Enter..." | Out-Null
             }
-            '^logs$' {
-                Clear-Screen
-                Write-Host "${script:BOLD}Logs for $($script:SELECTED_SERVER):${script:NC}"
-                Invoke-Hz servers run $script:SELECTED_SERVER -- logs
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^logs -f$' {
-                Clear-Screen
-                Write-Host "${script:BOLD}Following logs for $($script:SELECTED_SERVER) (Press Ctrl+C to stop):${script:NC}"
-                Invoke-Hz servers run $script:SELECTED_SERVER -- logs -f
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^players$' {
-                Clear-Screen
-                Write-Host "${script:BOLD}Players online:${script:NC}"
-                Invoke-Hz servers run $script:SELECTED_SERVER -- players
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^op$' {
-                Write-Host "${script:BOLD}${script:CYAN}Player name to OP: ${script:NC}" -NoNewline
-                $p = Read-Host
-                if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- op $p }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^deop$' {
-                Write-Host "${script:BOLD}${script:CYAN}Player name to DEOP: ${script:NC}" -NoNewline
-                $p = Read-Host
-                if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- deop $p }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
+            '^logs$'    { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- logs;    Read-Host "Press Enter..." | Out-Null }
+            '^logs -f$' { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- logs -f; Read-Host "Press Enter..." | Out-Null }
+            '^players$' { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- players; Read-Host "Press Enter..." | Out-Null }
+            '^op$'      { $p = Read-Host "Player to OP";   if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- op $p };   Read-Host "Press Enter..." | Out-Null }
+            '^deop$'    { $p = Read-Host "Player to DEOP"; if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- deop $p }; Read-Host "Press Enter..." | Out-Null }
             '^whitelist$' {
-                Clear-Screen
-                Write-Host "${script:BOLD}Whitelist Management for $($script:SELECTED_SERVER):${script:NC}"
-                Write-Host "  ${script:CYAN}on${script:NC}        - Enable whitelist"
-                Write-Host "  ${script:CYAN}off${script:NC}       - Disable whitelist"
-                Write-Host "  ${script:CYAN}list${script:NC}      - Show whitelisted players"
-                Write-Host "  ${script:CYAN}add${script:NC} NAME  - Add player to whitelist"
-                Write-Host "  ${script:CYAN}remove${script:NC} NAME - Remove player from whitelist"
-                Write-Host "  ${script:RED}Exit${script:NC}      - Cancel"
-                Write-Host "${script:BOLD}${script:CYAN}whitelist> ${script:NC}" -NoNewline
-                $wl = Read-Host
+                $wl = Read-Host "on/off/list/add/remove"
                 switch -regex ($wl) {
-                    '^on$'     { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist on     }
-                    '^off$'    { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist off    }
-                    '^list$'   { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist list   }
-                    '^add' {
-                        Write-Host "${script:BOLD}${script:CYAN}Player name: ${script:NC}" -NoNewline
-                        $p = Read-Host
-                        if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist add $p }
-                    }
-                    '^remove' {
-                        Write-Host "${script:BOLD}${script:CYAN}Player name: ${script:NC}" -NoNewline
-                        $p = Read-Host
-                        if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist remove $p }
-                    }
+                    '^on$'     { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist on }
+                    '^off$'    { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist off }
+                    '^list$'   { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist list }
+                    '^add'     { $p = Read-Host "Player"; if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist add $p } }
+                    '^remove'  { $p = Read-Host "Player"; if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- whitelist remove $p } }
                 }
-                Read-Host "Press Enter to return..." | Out-Null
+                Read-Host "Press Enter..." | Out-Null
             }
-            '^kick$' {
-                Write-Host "${script:BOLD}${script:CYAN}Player to kick: ${script:NC}" -NoNewline
-                $p = Read-Host
-                if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- kick $p }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^ban$' {
-                Write-Host "${script:BOLD}${script:CYAN}Player to ban: ${script:NC}" -NoNewline
-                $p = Read-Host
-                if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- ban $p }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^pardon$' {
-                Write-Host "${script:BOLD}${script:CYAN}Player to pardon: ${script:NC}" -NoNewline
-                $p = Read-Host
-                if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- pardon $p }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^ban-ip$' {
-                Write-Host "${script:BOLD}${script:CYAN}IP to ban: ${script:NC}" -NoNewline
-                $ip = Read-Host
-                if ($ip) { Invoke-Hz servers run $script:SELECTED_SERVER -- ban-ip $ip }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^pardon-ip$' {
-                Write-Host "${script:BOLD}${script:CYAN}IP to pardon: ${script:NC}" -NoNewline
-                $ip = Read-Host
-                if ($ip) { Invoke-Hz servers run $script:SELECTED_SERVER -- pardon-ip $ip }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^backup$' {
-                Clear-Screen
-                Write-Host "Creating backup for $($script:SELECTED_SERVER)..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- backup
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^backups$' {
-                Clear-Screen
-                Write-Host "${script:BOLD}Backups for $($script:SELECTED_SERVER):${script:NC}"
-                Invoke-Hz servers run $script:SELECTED_SERVER -- backups
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^restore$' {
-                Write-Host "${script:BOLD}${script:CYAN}Backup name to restore: ${script:NC}" -NoNewline
-                $b = Read-Host
-                if ($b) { Invoke-Hz servers run $script:SELECTED_SERVER -- restore $b }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^config$' {
-                Clear-Screen
-                Write-Host "${script:BOLD}Config for $($script:SELECTED_SERVER):${script:NC}"
-                Invoke-Hz servers run $script:SELECTED_SERVER -- config
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^config set$' {
-                Write-Host "${script:BOLD}${script:CYAN}Enter KEY=VALUE: ${script:NC}" -NoNewline
-                $kv = Read-Host
-                if ($kv) { Invoke-Hz servers run $script:SELECTED_SERVER -- config set $kv }
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^panel$' {
-                Clear-Screen
-                Write-Host "Generating panel link for $($script:SELECTED_SERVER)..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- panel
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^update$' {
-                Clear-Screen
-                Write-Host "Updating $($script:SELECTED_SERVER)..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- update
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^rollback$' {
-                Clear-Screen
-                Write-Host "Rolling back $($script:SELECTED_SERVER)..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- rollback
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^init$' {
-                Clear-Screen
-                Write-Host "Initializing server files for $($script:SELECTED_SERVER)..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- init
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^service install$' {
-                Clear-Screen
-                Write-Host "Installing service for $($script:SELECTED_SERVER)..."
-                Invoke-Hz servers run $script:SELECTED_SERVER -- service install
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
-            '^(setup|set-up)$' {
-                Clear-Screen
-                Write-Host "Setting up server files..."
-                Invoke-Hz servers set-up
-                Write-Host "----------------------------------------------------------"
-                Read-Host "Press Enter to return..." | Out-Null
-            }
+            '^kick$'      { $p = Read-Host "Player"; if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- kick $p };      Read-Host "Press Enter..." | Out-Null }
+            '^ban$'       { $p = Read-Host "Player"; if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- ban $p };       Read-Host "Press Enter..." | Out-Null }
+            '^pardon$'    { $p = Read-Host "Player"; if ($p) { Invoke-Hz servers run $script:SELECTED_SERVER -- pardon $p };    Read-Host "Press Enter..." | Out-Null }
+            '^ban-ip$'    { $ip = Read-Host "IP";    if ($ip) { Invoke-Hz servers run $script:SELECTED_SERVER -- ban-ip $ip };    Read-Host "Press Enter..." | Out-Null }
+            '^pardon-ip$' { $ip = Read-Host "IP";    if ($ip) { Invoke-Hz servers run $script:SELECTED_SERVER -- pardon-ip $ip }; Read-Host "Press Enter..." | Out-Null }
+            '^backup$'    { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- backup;  Read-Host "Press Enter..." | Out-Null }
+            '^backups$'   { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- backups; Read-Host "Press Enter..." | Out-Null }
+            '^restore$'   { $b = Read-Host "Backup name"; if ($b) { Invoke-Hz servers run $script:SELECTED_SERVER -- restore $b }; Read-Host "Press Enter..." | Out-Null }
+            '^config$'    { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- config; Read-Host "Press Enter..." | Out-Null }
+            '^config set$'{ $kv = Read-Host "KEY=VALUE"; if ($kv) { Invoke-Hz servers run $script:SELECTED_SERVER -- config set $kv }; Read-Host "Press Enter..." | Out-Null }
+            '^panel$'     { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- panel; Read-Host "Press Enter..." | Out-Null }
+            '^update$'    { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- update; Read-Host "Press Enter..." | Out-Null }
+            '^rollback$'  { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- rollback; Read-Host "Press Enter..." | Out-Null }
+            '^init$'      { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- init; Read-Host "Press Enter..." | Out-Null }
+            '^service install$' { Clear-Screen; Invoke-Hz servers run $script:SELECTED_SERVER -- service install; Read-Host "Press Enter..." | Out-Null }
+            '^(setup|set-up)$'  { Clear-Screen; Invoke-Hz servers set-up; Read-Host "Press Enter..." | Out-Null }
             '^delete$' {
-                Write-Host "${script:BOLD}${script:RED}Are you sure you want to delete $($script:SELECTED_SERVER) and its files? [y/N]: ${script:NC}" -NoNewline
-                $confirm = Read-Host
+                $confirm = Read-Host "Delete $($script:SELECTED_SERVER) and files? [y/N]"
                 if ($confirm -match '^[Yy]$') {
                     $srvDir = ""
                     try {
@@ -1929,87 +1518,43 @@ Read-Host | Out-Null
                     } catch { }
                     Invoke-Hz servers forget $script:SELECTED_SERVER
                     if ($srvDir -and $srvDir -ne 'null') { Remove-Item -LiteralPath $srvDir -Recurse -Force -ErrorAction SilentlyContinue }
-                    Write-Host "${script:GREEN}Server deleted.${script:NC}"
-                    Read-Host "Press Enter to return..." | Out-Null
+                    Read-Host "Press Enter..." | Out-Null
                     return
                 }
-                Read-Host "Press Enter to return..." | Out-Null
+                Read-Host "Press Enter..." | Out-Null
             }
             '^forget$' {
-                Write-Host "${script:BOLD}${script:RED}Are you sure you want to forget $($script:SELECTED_SERVER)? [y/N]: ${script:NC}" -NoNewline
-                $confirm = Read-Host
+                $confirm = Read-Host "Forget $($script:SELECTED_SERVER)? [y/N]"
                 if ($confirm -match '^[Yy]$') { Invoke-Hz servers forget $script:SELECTED_SERVER }
-                Read-Host "Press Enter to return..." | Out-Null
+                Read-Host "Press Enter..." | Out-Null
             }
             { $_ -in 'Exit','exit','0' } { return }
-            default {
-                Write-Host "Unknown command."
-                Start-Sleep -Seconds 1
-            }
+            default { Write-Host "Unknown command."; Start-Sleep -Seconds 1 }
         }
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Create Server Wizard
-# ─────────────────────────────────────────────────────────────
 function Page-CreateServer {
     Clear-Screen
-    Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
     Write-Host "${script:BOLD}${script:PURPLE}  Create a new Server${script:NC}"
-    Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
-
-    Write-Host "${script:BOLD}${script:CYAN}Server Name: ${script:NC}" -NoNewline
-    $srvName = Read-Host
-    if ([string]::IsNullOrWhiteSpace($srvName)) {
-        Write-Host "Name cannot be empty."
-        Start-Sleep -Seconds 1
-        return
-    }
+    $srvName = Read-Host "Server Name"
+    if ([string]::IsNullOrWhiteSpace($srvName)) { Write-Host "Name cannot be empty."; Start-Sleep -Seconds 1; return }
 
     $cliArgs = @("servers", "create", "--name", $srvName)
-
-    Write-Host "${script:BOLD}${script:CYAN}Seed (optional): ${script:NC}" -NoNewline
-    $seed = Read-Host
-    if ($seed) { $cliArgs += @("--seed", $seed) }
-
-    Write-Host "${script:BOLD}${script:CYAN}Mode (survival/creative/adventure/spectator) (optional): ${script:NC}" -NoNewline
-    $mode = Read-Host
-    if ($mode) { $cliArgs += @("--mode", $mode.ToLower()) }
-
-    Write-Host "${script:BOLD}${script:CYAN}Difficulty (peaceful/easy/normal/hard) (optional): ${script:NC}" -NoNewline
-    $difficulty = Read-Host
-    if ($difficulty) { $cliArgs += @("--difficulty", $difficulty.ToLower()) }
-
-    Write-Host "${script:BOLD}${script:CYAN}Max Players (optional): ${script:NC}" -NoNewline
-    $maxPlayers = Read-Host
-    if ($maxPlayers) {
-        if ($maxPlayers -match '^\d+$' -and [long]$maxPlayers -le 4294967295) {
-            $cliArgs += @("--max-players", $maxPlayers)
-        } else {
-            Write-Host "${script:RED}Invalid max players. Must be a number between 0 and 4294967295. Using default.${script:NC}"
-            Start-Sleep -Seconds 2
-        }
-    }
-
-    Write-Host "${script:BOLD}${script:CYAN}Accept EULA? [y/N]: ${script:NC}" -NoNewline
-    $eula = Read-Host
-    if ($eula -match '^[Yy]$') { $cliArgs += "--accept-eula" }
-
-    Write-Host "${script:BOLD}${script:CYAN}Offline Mode? [y/N]: ${script:NC}" -NoNewline
-    $offline = Read-Host
-    if ($offline -match '^[Yy]$') { $cliArgs += "--offline" }
+    $seed = Read-Host "Seed (optional)"; if ($seed) { $cliArgs += @("--seed", $seed) }
+    $mode = Read-Host "Mode (optional)"; if ($mode) { $cliArgs += @("--mode", $mode.ToLower()) }
+    $difficulty = Read-Host "Difficulty (optional)"; if ($difficulty) { $cliArgs += @("--difficulty", $difficulty.ToLower()) }
+    $maxPlayers = Read-Host "Max Players (optional)"
+    if ($maxPlayers -and $maxPlayers -match '^\d+$') { $cliArgs += @("--max-players", $maxPlayers) }
+    $eula = Read-Host "Accept EULA? [y/N]"; if ($eula -match '^[Yy]$') { $cliArgs += "--accept-eula" }
+    $offline = Read-Host "Offline Mode? [y/N]"; if ($offline -match '^[Yy]$') { $cliArgs += "--offline" }
 
     Clear-Screen
     Write-Host "Creating server '$srvName'..."
     Invoke-Hz @cliArgs
-    Write-Host "----------------------------------------------------------"
-    Read-Host "Press Enter to return to server list..." | Out-Null
+    Read-Host "Press Enter to return..." | Out-Null
 }
 
-# ─────────────────────────────────────────────────────────────
-# Mod Browser
-# ─────────────────────────────────────────────────────────────
 function Add-ParsedModResults {
     param(
         [string]$Raw,
@@ -2023,13 +1568,9 @@ function Add-ParsedModResults {
     if ($Raw -match '^(Error|error)(:|\s)' -or
         $Raw -match 'connection refused' -or
         $Raw -match 'Failed to connect' -or
-        $Raw -match 'failed to connect') {
-        return
-    }
+        $Raw -match 'failed to connect') { return }
 
-    $pendingHeader = ""
-    $pendingSlug   = ""
-    $tmpMeta       = ""
+    $pendingHeader = ""; $pendingSlug = ""; $tmpMeta = ""
 
     foreach ($line in ($Raw -split "`n")) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -2037,10 +1578,8 @@ function Add-ParsedModResults {
 
         if ($line -notmatch '^\s') {
             if ($pendingHeader) {
-                $Headers.Add($pendingHeader)
-                $Slugs.Add($pendingSlug)
-                $Metas.Add($tmpMeta)
-                $Sources.Add($Source)
+                $Headers.Add($pendingHeader); $Slugs.Add($pendingSlug)
+                $Metas.Add($tmpMeta); $Sources.Add($Source)
                 $tmpMeta = ""
             }
             if ($line -match '^(.*)\ \((.*)\)\ (.*)$') {
@@ -2055,21 +1594,15 @@ function Add-ParsedModResults {
         }
     }
     if ($pendingHeader) {
-        $Headers.Add($pendingHeader)
-        $Slugs.Add($pendingSlug)
-        $Metas.Add($tmpMeta)
-        $Sources.Add($Source)
+        $Headers.Add($pendingHeader); $Slugs.Add($pendingSlug)
+        $Metas.Add($tmpMeta); $Sources.Add($Source)
     }
 }
 
 function Page-ModBrowser {
-    $kindFilter      = "mods"
-    $categoryFilter  = ""
-    $tagFilter       = ""
-    $sortFilter      = "Best match"
-    $everythingFlag  = ""
-    $searchQuery     = ""
-    $needFetch       = $true
+    $kindFilter = "mods"; $categoryFilter = ""; $tagFilter = ""
+    $sortFilter = "Best match"; $everythingFlag = ""; $searchQuery = ""
+    $needFetch = $true
 
     $resHeaders = [System.Collections.Generic.List[string]]::new()
     $resSlugs   = [System.Collections.Generic.List[string]]::new()
@@ -2078,38 +1611,12 @@ function Page-ModBrowser {
 
     while ($true) {
         Clear-Screen
-        Write-Host "${script:BOLD}==================================================================${script:NC}"
         Write-Host "${script:BOLD}  Horizon Mod Browser${script:NC}"
-        Write-Host "${script:BOLD}==================================================================${script:NC}"
-        Write-Host "${script:BOLD}Active Filters:${script:NC}"
-        Write-Host "  Kind:     ${script:CYAN}$kindFilter${script:NC}"
-
-        $catDisplay = "None"
-        if ($categoryFilter) { $catDisplay = $categoryFilter }
-        $tagDisplay = "None"
-        if ($tagFilter) { $tagDisplay = $tagFilter }
-        $searchDisplay = "None"
-        if ($searchQuery) { $searchDisplay = $searchQuery }
-        $allDisplay = "No"
-        if ($everythingFlag) { $allDisplay = "Yes" }
-
-        Write-Host "  Category: ${script:CYAN}$catDisplay${script:NC}"
-        Write-Host "  Tag:      ${script:CYAN}$tagDisplay${script:NC}"
-        Write-Host "  Search:   ${script:CYAN}$searchDisplay${script:NC}"
-        Write-Host "  Sort:     ${script:CYAN}$sortFilter${script:NC}"
-        Write-Host "  Show All: ${script:CYAN}$allDisplay${script:NC}"
+        Write-Host "Kind: ${script:CYAN}$kindFilter${script:NC}  Cat: ${script:CYAN}$categoryFilter${script:NC}  Tag: ${script:CYAN}$tagFilter${script:NC}"
+        Write-Host "Search: ${script:CYAN}$searchQuery${script:NC}  Show All: ${script:CYAN}$everythingFlag${script:NC}"
         Write-Host "------------------------------------------------------------------"
-        Write-Host "${script:BOLD}Commands:${script:NC}"
-        Write-Host "  [Enter]          - Refresh / Load registry"
-        Write-Host "  search <term>    - Search for mods by name/keyword ${script:YELLOW}(Max 20 results, use specific words to narrow down)${script:NC}"
-        Write-Host "  kind <type>      - Filter by mods, modpack, resourcepack, shaderpack"
-        Write-Host "  cat <category>   - Filter by category (e.g., Adventure, Tech)"
-        Write-Host "  tag <tag>        - Filter by tag (e.g., #port, #horizon)"
-        Write-Host "  sort <method>    - Sort by Best match, Downloads, Newest, Updated"
-        Write-Host "  all              - Toggle show all versions (--everything)"
-        Write-Host "  install <id>     - Install a mod to an instance (ID, number, or slug)"
-        Write-Host "  clear            - Clear all filters"
-        Write-Host "  ${script:YELLOW}Exit${script:NC}             - Return to Main Menu"
+        Write-Host "  search <term> | kind <type> | cat <c> | tag <t> | all | clear"
+        Write-Host "  install <id> | Exit"
         Write-Host "------------------------------------------------------------------"
 
         if ($needFetch) {
@@ -2126,10 +1633,10 @@ function Page-ModBrowser {
 
             Write-Host "${script:CYAN}Loading from Horizon registry...${script:NC}"
             $hzArgs = @("mods", "search", $searchQuery)
-            if ($cliKind)         { $hzArgs += @("--kind", $cliKind) }
-            if ($categoryFilter)  { $hzArgs += $categoryFilter }
-            if ($tagFilter)       { $hzArgs += $tagFilter }
-            if ($everythingFlag)  { $hzArgs += $everythingFlag }
+            if ($cliKind)        { $hzArgs += @("--kind", $cliKind) }
+            if ($categoryFilter) { $hzArgs += $categoryFilter }
+            if ($tagFilter)      { $hzArgs += $tagFilter }
+            if ($everythingFlag) { $hzArgs += $everythingFlag }
             $hzArgs += @("--source", "horizon")
             $rawHz = Invoke-HzSilent @hzArgs
 
@@ -2139,12 +1646,11 @@ function Page-ModBrowser {
 
             $mrCount = 0
             if ($kindFilter -eq 'resourcepack') {
-                Write-Host "${script:CYAN}Loading from Modrinth...${script:NC}"
                 $mrArgs = @("mods", "search", $searchQuery)
-                if ($cliKind)         { $mrArgs += @("--kind", $cliKind) }
-                if ($categoryFilter)  { $mrArgs += $categoryFilter }
-                if ($tagFilter)       { $mrArgs += $tagFilter }
-                if ($everythingFlag)  { $mrArgs += $everythingFlag }
+                if ($cliKind)        { $mrArgs += @("--kind", $cliKind) }
+                if ($categoryFilter) { $mrArgs += $categoryFilter }
+                if ($tagFilter)      { $mrArgs += $tagFilter }
+                if ($everythingFlag) { $mrArgs += $everythingFlag }
                 $mrArgs += @("--source", "modrinth")
                 $rawMr = Invoke-HzSilent @mrArgs
 
@@ -2155,15 +1661,13 @@ function Page-ModBrowser {
         }
 
         $total = $resHeaders.Count
-
         Write-Host "${script:BOLD}=== Results ===${script:NC}"
         if ($kindFilter -eq 'resourcepack') {
             Write-Host "${script:DIM}  Horizon: $hzCount  |  Modrinth: $mrCount${script:NC}"
         }
 
-        if ($total -eq 0) {
-            Write-Host "No mods found."
-        } else {
+        if ($total -eq 0) { Write-Host "No mods found." }
+        else {
             $outputStr = ""
             for ($i = 0; $i -lt $total; $i++) {
                 $num = $i + 1
@@ -2185,53 +1689,38 @@ function Page-ModBrowser {
         $cmd = Read-Host
         if ([string]::IsNullOrEmpty($cmd)) { $needFetch = $true; continue }
 
-        if ($cmd -match '^search\s+(.*)') {
-            $searchQuery = $Matches[1]; $needFetch = $true
-        }
+        if ($cmd -match '^search\s+(.*)') { $searchQuery = $Matches[1]; $needFetch = $true }
         elseif ($cmd -match '^kind\s+(.*)') {
             $k = $Matches[1]
             if ($k -in 'mods','modpack','resourcepack','shaderpack') { $kindFilter = $k; $needFetch = $true }
-            else { Write-Host "Invalid kind. Use: mods, modpack, resourcepack, shaderpack"; Start-Sleep -Seconds 2 }
+            else { Write-Host "Invalid kind."; Start-Sleep -Seconds 2 }
         }
-        elseif ($cmd -match '^cat\s+(.*)')   { $categoryFilter = $Matches[1]; $needFetch = $true }
-        elseif ($cmd -match '^tag\s+(.*)')   { $tagFilter = $Matches[1]; $needFetch = $true }
-        elseif ($cmd -match '^sort\s+(.*)')  { $sortFilter = $Matches[1] }
-        elseif ($cmd -eq 'all')              { $everythingFlag = if ($everythingFlag) { "" } else { "--everything" }; $needFetch = $true }
+        elseif ($cmd -match '^cat\s+(.*)')  { $categoryFilter = $Matches[1]; $needFetch = $true }
+        elseif ($cmd -match '^tag\s+(.*)')  { $tagFilter = $Matches[1]; $needFetch = $true }
+        elseif ($cmd -match '^sort\s+(.*)') { $sortFilter = $Matches[1] }
+        elseif ($cmd -eq 'all')             { $everythingFlag = if ($everythingFlag) { "" } else { "--everything" }; $needFetch = $true }
         elseif ($cmd -eq 'clear') {
             $kindFilter = "mods"; $categoryFilter = ""; $tagFilter = ""; $everythingFlag = ""; $sortFilter = "Best match"; $searchQuery = ""; $needFetch = $true
         }
         elseif ($cmd -match '^install\s+(.*)') {
             $modInput = $Matches[1]
             if ([string]::IsNullOrEmpty($modInput)) {
-                Write-Host "${script:BOLD}${script:CYAN}Enter mod ID, number, or slug to install: ${script:NC}" -NoNewline
-                $modInput = Read-Host
+                $modInput = Read-Host "Enter mod ID, number, or slug"
                 if (-not $modInput) { continue }
             }
-
-            $targetSlug   = $modInput
-            $targetSource = "horizon"
-
+            $targetSlug = $modInput; $targetSource = "horizon"
             if ($modInput -match '^\d+$') {
                 $idx = [int]$modInput - 1
                 if ($idx -ge 0 -and $idx -lt $total) {
                     $targetSlug   = $resSlugs[$idx]
                     $targetSource = $resSources[$idx]
-                    Write-Host "Selected: $($resHeaders[$idx]) ($targetSlug) from $targetSource"
-                } else {
-                    Write-Host "${script:RED}Invalid number '$modInput'. Not in current list.${script:NC}"
-                    Start-Sleep -Seconds 2
-                    continue
-                }
+                } else { Write-Host "${script:RED}Invalid number.${script:NC}"; Start-Sleep -Seconds 2; continue }
             }
 
-            Write-Host "${script:CYAN}Fetching available Horizon instances...${script:NC}"
             $instancesRaw = Invoke-HzSilent instance list
             if ([string]::IsNullOrEmpty($instancesRaw)) { $instancesRaw = Invoke-HzSilent instance }
 
-            $validInsts = @()
-            $instNames  = @()
-            $currentLine = ""
-
+            $validInsts = @(); $instNames = @(); $currentLine = ""
             foreach ($line in ($instancesRaw -split "`n")) {
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
                 if ($line -match '^\s+(/|[A-Za-z]:[\\/])') {
@@ -2240,80 +1729,51 @@ function Page-ModBrowser {
                         $validInsts += (Split-Path -Leaf $p)
                         $instNames  += $currentLine.TrimStart()
                     }
-                    $currentLine = ""
-                    continue
+                    $currentLine = ""; continue
                 }
                 $currentLine = $line
             }
 
-            if ($validInsts.Count -eq 0) {
-                Write-Host "${script:RED}No compatible Horizon instances found.${script:NC}"
-                Read-Host "Press Enter to continue..." | Out-Null
-                continue
-            }
+            if ($validInsts.Count -eq 0) { Write-Host "${script:RED}No compatible instances.${script:NC}"; Read-Host "Enter..." | Out-Null; continue }
 
             Clear-Screen
-            Write-Host "${script:BOLD}Select an instance to install '$targetSlug' into:${script:NC}"
-            for ($i = 0; $i -lt $instNames.Count; $i++) {
-                Write-Host "  $($i+1)) $($instNames[$i])"
-            }
-            Write-Host "  ${script:RED}Exit)${script:NC} Cancel"
-            Write-Host "${script:BOLD}${script:CYAN}select instance> ${script:NC}" -NoNewline
-            $selIdx = Read-Host
+            Write-Host "Select instance for '$targetSlug':"
+            for ($i = 0; $i -lt $instNames.Count; $i++) { Write-Host "  $($i+1)) $($instNames[$i])" }
+            $selIdx = Read-Host "select instance"
 
             if ($selIdx -match '^\d+$' -and [int]$selIdx -ge 1 -and [int]$selIdx -le $validInsts.Count) {
                 $targetInst = $validInsts[[int]$selIdx - 1]
-                Write-Host "${script:CYAN}Installing $targetSlug (from $targetSource) into $targetInst...${script:NC}"
                 Invoke-Hz mods install --source $targetSource --instance $targetInst $targetSlug
 
                 if ($targetSource -eq 'horizon') {
-                    Write-Host ""
-                    Write-Host "${script:YELLOW}Would you like to build native mods for this instance? [y/N]${script:NC}"
-                    $buildChoice = Read-Host
+                    $buildChoice = Read-Host "Build native mods now? [y/N]"
                     if ($buildChoice -match '^[Yy]$') {
                         Clear-Screen
-                        Write-Host "${script:BOLD}Build Options for ${targetInst}:${script:NC}"
-                        Write-Host "  ${script:CYAN}1)${script:NC} Build on current installed version"
-                        Write-Host "  ${script:CYAN}2)${script:NC} Build on a specific installed version"
-                        Write-Host "  ${script:CYAN}3)${script:NC} Update to newest installed version and build"
-                        Write-Host "  ${script:RED}Exit)${script:NC} Cancel"
-                        Write-Host "${script:BOLD}${script:CYAN}choice> ${script:NC}" -NoNewline
-                        $bOpt = Read-Host
+                        Write-Host "  ${script:CYAN}1)${script:NC} Current version"
+                        Write-Host "  ${script:CYAN}2)${script:NC} Specific version"
+                        Write-Host "  ${script:CYAN}3)${script:NC} Update to newest and build"
+                        $bOpt = Read-Host "choice"
 
                         $bArgs = @("native-build", "--instance", $targetInst, "--trust-native-code")
                         if ($bOpt -eq '2') {
-                            Write-Host "`n${script:CYAN}Installed base versions:${script:NC}"
                             try {
                                 $parsed = (Invoke-HzSilent versions --installed --json) | ConvertFrom-Json
                                 @($parsed.installed) | Where-Object { $_ -notlike 'native-*' } | ForEach-Object -Begin { $n = 1 } -Process { Write-Host "  $n) $_"; $n++ }
                             } catch { }
-                            Write-Host "${script:BOLD}${script:CYAN}Enter base version tag: ${script:NC}" -NoNewline
-                            $baseTag = Read-Host
+                            $baseTag = Read-Host "Enter base version tag"
                             if ($baseTag) { $bArgs += @("--version", $baseTag) }
-                        } elseif ($bOpt -eq '3') {
-                            $bArgs += "--update"
-                        }
+                        } elseif ($bOpt -eq '3') { $bArgs += "--update" }
 
-                        Write-Host "${script:CYAN}Building native mods...${script:NC}"
                         $buildOut = Invoke-HzSilent @bArgs
                         Write-Host $buildOut
-
                         if ($buildOut -match '(native-[A-Za-z0-9-]+)') {
                             $newTag = $Matches[1]
-                            Write-Host "${script:CYAN}Setting instance '$targetInst' to use the new build '$newTag'...${script:NC}"
                             Invoke-Hz instance version $targetInst $newTag
-                            Write-Host "${script:GREEN}Successfully built and selected native version '$newTag'.${script:NC}"
-                        } else {
-                            Write-Host "${script:YELLOW}Build finished. (Launcher should have auto-selected the new version)${script:NC}"
+                            Write-Host "${script:GREEN}Built and selected $newTag.${script:NC}"
                         }
                     }
                 }
-
-                Write-Host "----------------------------------------------------------"
                 Read-Host "Press Enter to continue..." | Out-Null
-            } else {
-                Write-Host "Cancelled."
-                Start-Sleep -Seconds 1
             }
         }
         elseif ($cmd -in 'Exit','exit','0') { return }
@@ -2321,9 +1781,6 @@ function Page-ModBrowser {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Main Menu
-# ─────────────────────────────────────────────────────────────
 function Page-MainMenu {
     while ($true) {
         Clear-Screen
@@ -2344,7 +1801,7 @@ function Page-MainMenu {
         Write-Host "  ${script:CYAN}3) Servers${script:NC}"
         Write-Host "  ${script:CYAN}4) Skins${script:NC}"
         Write-Host "  ${script:CYAN}5) Versions${script:NC}"
-        Write-Host "  ${script:CYAN}where${script:NC} - Show launcher context (exe/cwd/log)"
+        Write-Host "  ${script:CYAN}where${script:NC} - Show launcher context"
         Write-Host "  ${script:YELLOW}Exit${script:NC} - Log out"
         Write-Host "------------------------------------------------------------------"
         Write-Host "${script:BOLD}${script:CYAN}tab> ${script:NC}" -NoNewline
@@ -2357,16 +1814,14 @@ function Page-MainMenu {
             '^(3|servers|Servers)$'      { Page-Servers }
             '^(4|skins|Skins)$' {
                 Clear-Screen
-                Write-Host "${script:BOLD}${script:CYAN}-- Skins --${script:NC}"
-                Write-Host "${script:YELLOW}Skins are not yet supported via the CLI. Please use the GUI.${script:NC}"
-                Read-Host "Press Enter to return..." | Out-Null
+                Write-Host "${script:YELLOW}Skins not yet supported via CLI.${script:NC}"
+                Read-Host "Press Enter..." | Out-Null
             }
             '^(5|versions|Versions)$'    { Page-Versions }
             '^(where|ctx|context)$' {
                 Clear-Screen
                 Write-LauncherContext
-                Write-Host ""
-                Read-Host "Press Enter to return..." | Out-Null
+                Read-Host "Press Enter..." | Out-Null
             }
             { $_ -in 'Exit','exit','0' } { return }
             default { Write-Host "Invalid tab."; Start-Sleep -Seconds 1 }
@@ -2374,9 +1829,6 @@ function Page-MainMenu {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Account detection (JSON-based)
-# ─────────────────────────────────────────────────────────────
 function Get-AccountList {
     $raw = Invoke-HzSilent account list --json
     if (-not [string]::IsNullOrWhiteSpace($raw)) {
@@ -2386,22 +1838,16 @@ function Get-AccountList {
                 $parsed = $raw.Substring($i) | ConvertFrom-Json -ErrorAction Stop
                 if ($null -eq $parsed) { return @() }
                 if ($parsed -is [System.Array]) { return @($parsed) }
-                if ($parsed.PSObject.Properties.Name -contains 'accounts') {
-                    return @($parsed.accounts)
-                }
+                if ($parsed.PSObject.Properties.Name -contains 'accounts') { return @($parsed.accounts) }
                 return @($parsed)
             } catch { }
         }
     }
-
     $plain = Invoke-HzSilent account list
     if ([string]::IsNullOrWhiteSpace($plain)) { return @() }
     if ($plain -match '(?i)not\s+signed\s+in' -or $plain -match '(?i)no\s+accounts') { return @() }
     if ($plain -match '(?i)Signed in as\s+(.+)$') {
         return @([pscustomobject]@{ username = $Matches[1].Trim() })
-    }
-    if ($plain -match '(?i)\bReady\b') {
-        return @([pscustomobject]@{ username = "(signed in)" })
     }
     return @()
 }
@@ -2435,31 +1881,18 @@ function Show-SignInFailureHelp {
     Write-Host "${script:RED}Sign-in did not complete.${script:NC}"
     $out = $script:LAST_HZ_OUTPUT
     if ($out -match '(?i)could not reach|could not connect|connection refused|connection timed out|network is unreachable|name resolution|dns|proxy|timed out') {
-        Write-Host "${script:YELLOW}The launcher could not reach Microsoft/Mojang services.${script:NC}"
-        Write-Host "${script:YELLOW}This machine may have no internet access, broken DNS,${script:NC}"
-        Write-Host "${script:YELLOW}or a firewall/proxy blocking the request.${script:NC}"
-        Write-Host ""
-        Write-Host "${script:CYAN}Run a connectivity test now? [y/N]${script:NC} " -NoNewline
-        $ans = Read-Host
+        Write-Host "${script:YELLOW}Could not reach Microsoft/Mojang services.${script:NC}"
+        $ans = Read-Host "Run connectivity test? [y/N]"
         if ($ans -match '^[Yy]$') {
-            $targets = @(
+            foreach ($t in @(
                 @{ Host = "login.microsoftonline.com"; Port = 443 },
                 @{ Host = "api.minecraftservices.com";  Port = 443 },
-                @{ Host = "api.mojang.com";             Port = 443 }
-            )
-            $allOk = $true
-            foreach ($t in $targets) {
+                @{ Host = "api.mojang.com";             Port = 443 })) {
                 if (Test-TcpPort -HostName $t.Host -Port $t.Port) {
                     Write-Host "  ${script:GREEN}OK${script:NC}  $($t.Host):$($t.Port)"
                 } else {
                     Write-Host "  ${script:RED}FAIL${script:NC} $($t.Host):$($t.Port)"
-                    $allOk = $false
                 }
-            }
-            if ($allOk) {
-                Write-Host "${script:YELLOW}Network OK but sign-in failed — check system clock / AV / firewall.${script:NC}"
-            } else {
-                Write-Host "${script:YELLOW}Fix DNS/network/proxy for the FAILing hosts, then retry.${script:NC}"
             }
         }
     } elseif ($out) {
@@ -2468,9 +1901,6 @@ function Show-SignInFailureHelp {
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Login Page
-# ─────────────────────────────────────────────────────────────
 function Page-Login {
     while ($true) {
         Clear-Screen
@@ -2487,46 +1917,37 @@ function Page-Login {
                 Write-Host "  ${script:GREEN}$(Format-AccountLine $acct)${script:NC}"
             }
             Write-Host ""
-            Write-Host "${script:GREEN}You are signed in.${script:NC}"
-            Write-Host "${script:DIM}(Note: 'switch' forces a new Microsoft login prompt. Use only if your token expired or you want another account.)${script:NC}"
-            Write-Host ""
-            Write-Host "${script:BOLD}Options:${script:NC}"
-            Write-Host "  ${script:CYAN}[Enter]${script:NC}  - Continue to Main Menu"
-            Write-Host "  ${script:CYAN}switch${script:NC}   - Force a new login / add another account"
-            Write-Host "  ${script:CYAN}list${script:NC}     - Refresh account list"
-            Write-Host "  ${script:CYAN}where${script:NC}    - Show launcher context (exe/cwd/log)"
-            Write-Host "  ${script:YELLOW}Exit${script:NC}     - Quit program"
+            Write-Host "  ${script:CYAN}[Enter]${script:NC}  - Continue"
+            Write-Host "  ${script:CYAN}switch${script:NC}   - Force new login"
+            Write-Host "  ${script:CYAN}list${script:NC}     - Refresh"
+            Write-Host "  ${script:CYAN}where${script:NC}    - Context"
+            Write-Host "  ${script:YELLOW}Exit${script:NC}     - Quit"
             Write-Host "${script:BOLD}${script:CYAN}> ${script:NC}" -NoNewline
             $ans = Read-Host
 
             if ([string]::IsNullOrEmpty($ans)) { return }
             elseif ($ans -eq 'switch') {
                 Clear-Screen
-                Write-Host "${script:CYAN}Starting sign-in process... Complete the login in your browser.${script:NC}"
+                Write-Host "${script:CYAN}Starting sign-in...${script:NC}"
                 Invoke-Hz account sign-in | Out-Null
-                Write-Host ""
                 if ($script:LAST_HZ_OUTPUT -match 'Signed in as') {
                     Write-Host "${script:GREEN}Sign-in successful.${script:NC}"
                     Start-Sleep -Milliseconds 800
                 } else {
                     Show-SignInFailureHelp
-                    Read-Host "Press Enter after you have finished logging in..." | Out-Null
+                    Read-Host "Press Enter after login" | Out-Null
                 }
                 return
             }
             elseif ($ans -eq 'list') { continue }
             elseif ($ans -eq 'where' -or $ans -eq 'ctx') {
-                Clear-Screen
-                Write-LauncherContext
-                Write-Host ""
-                Read-Host "Press Enter to return..." | Out-Null
+                Clear-Screen; Write-LauncherContext; Read-Host "Press Enter..." | Out-Null
             }
             elseif ($ans -in 'Exit','exit','0') { Clear-Screen; exit 0 }
         } else {
-            Write-Host "${script:YELLOW}No account is signed in for this user on this machine.${script:NC}"
-            Write-Host "${script:CYAN}Starting sign-in process... Complete the login in your browser.${script:NC}"
+            Write-Host "${script:YELLOW}No account signed in.${script:NC}"
+            Write-Host "${script:CYAN}Starting sign-in...${script:NC}"
             Invoke-Hz account sign-in | Out-Null
-            Write-Host ""
 
             if ($script:LAST_HZ_OUTPUT -match 'Signed in as') {
                 Write-Host "${script:GREEN}Sign-in successful.${script:NC}"
@@ -2542,21 +1963,15 @@ function Page-Login {
             }
 
             Show-SignInFailureHelp
-            $ans = Read-Host "Press Enter to retry, 'list' to refresh, 'where' for context, or 'Exit' to quit"
+            $ans = Read-Host "Press Enter to retry, 'where' for context, or 'Exit'"
             if ($ans -in 'Exit','exit','0') { Clear-Screen; exit 0 }
             if ($ans -eq 'where' -or $ans -eq 'ctx') {
-                Clear-Screen
-                Write-LauncherContext
-                Write-Host ""
-                Read-Host "Press Enter to return..." | Out-Null
+                Clear-Screen; Write-LauncherContext; Read-Host "Press Enter..." | Out-Null
             }
         }
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# Main Flow
-# ─────────────────────────────────────────────────────────────
 function Main {
     if (-not (Test-Dependencies)) { exit 1 }
     Find-Launcher
@@ -2579,6 +1994,7 @@ function Main {
     $forceTui = $env:HORIZON_FORCE_TUI_UPDATE -eq "true"
     Test-TuiUpdate -Force:$forceTui | Out-Null
     Update-HorizonLauncher
+    Get-LauncherVersion | Out-Null
 
     while ($true) {
         Page-Login

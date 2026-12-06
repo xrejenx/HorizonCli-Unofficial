@@ -16,7 +16,6 @@ LAUNCHER_VERSION=""
 
 # ── Version state ─────────────────────────────────────────────
 CLI_VERSION="0.0.0"
-# Resolve .version.txt relative to the script itself (works even via wrapper / symlink)
 SCRIPT_SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 VERSION_FILE="$(dirname "$SCRIPT_SELF")/.version.txt"
 CLI_REPO="xrejenx/HorizonCli-Unofficial"
@@ -51,7 +50,7 @@ clear_screen() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-install dependencies (jq, less, zenity) — Linux-only upside
+# Auto-install dependencies
 # ─────────────────────────────────────────────────────────────
 ensure_dependencies() {
     if [[ "${HORIZON_NO_AUTOINSTALL:-0}" == "1" ]]; then return 0; fi
@@ -400,7 +399,6 @@ update_launcher() {
         return 0
     fi
 
-    # Discover latest release tag via GitHub's "latest" redirect (no API / JSON needed)
     local latest_url remote_ver
     latest_url=$(curl -sfIL -o /dev/null -w '%{url_effective}' \
         "https://github.com/${CLI_REPO}/releases/latest" 2>/dev/null) || latest_url=""
@@ -425,7 +423,6 @@ update_launcher() {
     local tmpdir archive new_bin
     tmpdir=$(mktemp -d)
 
-    # Asset naming follows the release layout: Horizon-tui-<version>.(zip|tar.gz)
     local zip_url="https://github.com/${CLI_REPO}/releases/download/v${REMOTE_VERSION}/Horizon-tui-${REMOTE_VERSION}.zip"
     local tgz_url="https://github.com/${CLI_REPO}/releases/download/v${REMOTE_VERSION}/Horizon-tui-${REMOTE_VERSION}.tar.gz"
 
@@ -471,89 +468,46 @@ update_launcher() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-update: Horizon launcher binary
+# Auto-update: Horizon launcher (VERSION-BASED via launcher CLI)
 # ─────────────────────────────────────────────────────────────
-check_file_type() {
-    local file="$1"
-    local header
-    header=$(head -c 4 "$file" 2>/dev/null | od -An -tx1 | tr -d ' \n')
-    case "$header" in
-        1f8b*)     echo "gzip" ;;
-        504b*)     echo "zip"  ;;
-        7f454c46*) echo "elf"  ;;
-        4d5a*)     echo "exe"  ;;
-        *)         echo "unknown" ;;
-    esac
-}
-
 update_horizon_launcher() {
     if [[ "${HORIZON_NO_LAUNCHER_UPDATE:-0}" == "1" ]]; then return 0; fi
-    if ! command -v curl >/dev/null 2>&1; then return 0; fi
 
     echo -e "${CYAN}Checking for Horizon launcher update...${NC}"
-    local tmp
-    tmp=$(mktemp -d)
-    local dl="$tmp/horizon-dl"
 
-    if ! curl -sfL -o "$dl" "$HORIZON_DL_URL"; then
-        warn "Could not download Horizon launcher."
-        rm -rf "$tmp"
+    local check_json
+    check_json=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update --check --json 2>/dev/null )
+    if [[ -z "$check_json" ]]; then
+        warn "Could not query launcher update status (is the launcher runnable?)."
         return 0
     fi
 
-    local ftype
-    ftype=$(check_file_type "$dl")
+    local current_ver="" remote_ver=""
+    if command -v jq >/dev/null 2>&1; then
+        current_ver=$(echo "$check_json" | jq -r '.launcher_version // empty' 2>/dev/null)
+        remote_ver=$(echo "$check_json" | jq -r '.launcher_update // empty' 2>/dev/null)
+    else
+        current_ver=$(echo "$check_json" | sed -n 's/.*"launcher_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+        remote_ver=$(echo "$check_json" | sed -n 's/.*"launcher_update"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+    fi
 
-    # Extract candidate binary first (never overwrite the live one until verified)
-    local extracted_bin=""
-    case "$ftype" in
-        gzip)
-            local tarball="$tmp/horizon.tar.gz"
-            mv "$dl" "$tarball"
-            tar -xzf "$tarball" -C "$tmp"
-            extracted_bin=$(find "$tmp" -type f -name 'horizon-launcher*' ! -name '*.gz' ! -name '*.tar' | head -1)
-            ;;
-        zip)
-            local zpath="$tmp/horizon.zip"
-            mv "$dl" "$zpath"
-            unzip -q "$zpath" -d "$tmp" 2>/dev/null
-            extracted_bin=$(find "$tmp" -type f -name 'horizon-launcher*' | head -1)
-            ;;
-        elf)
-            extracted_bin="$dl"
-            ;;
-        exe)
-            warn "Server returned a Windows .exe — skipping on Linux."
-            rm -rf "$tmp"
-            return 0
-            ;;
-        *)
-            warn "Unknown launcher file type. Skipping."
-            rm -rf "$tmp"
-            return 0
-            ;;
-    esac
-
-    if [[ -z "$extracted_bin" || ! -f "$extracted_bin" ]]; then
-        warn "Could not extract horizon-launcher from download."
-        rm -rf "$tmp"
+    if [[ -z "$remote_ver" || "$remote_ver" == "null" ]]; then
+        ok "Horizon launcher is up-to-date (${current_ver:-unknown})."
         return 0
     fi
 
-    # ── Byte-compare with the currently installed binary ──────
-    # If it's identical, cancel the update (avoid pointless overwrite / touch).
-    if [[ -f "$HORIZON_EXE" ]] && cmp -s "$extracted_bin" "$HORIZON_EXE"; then
-        ok "Horizon launcher already up-to-date (identical binary). Skipping."
-        rm -rf "$tmp"
-        return 0
+    echo -e "${CYAN}Updating Horizon launcher from ${current_ver:-?} to ${remote_ver}...${NC}"
+
+    ( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update )
+    local rc=$?
+    if [[ $rc -eq 0 ]]; then
+        ok "Horizon launcher updated to ${remote_ver}."
+        LAUNCHER_VERSION="${remote_ver}"
+    else
+        warn "Launcher update command exited with code ${rc}."
     fi
 
-    chmod +x "$extracted_bin"
-    cp -f "$extracted_bin" "$HORIZON_EXE"
-    chmod +x "$HORIZON_EXE"
-    ok "Horizon launcher updated."
-
-    rm -rf "$tmp"
+    return 0
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -768,7 +722,7 @@ page_create_instance() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Versions Page (Management)
+# Versions Page
 # ─────────────────────────────────────────────────────────────
 page_versions() {
     local installed_json all_json
@@ -2360,7 +2314,10 @@ main() {
         update_launcher "false"
     fi
 
+    # Launcher update: version-based, delegating to `horizon-launcher update`
     update_horizon_launcher
+    # Refresh reported version after update
+    get_launcher_version
 
     while true; do
         page_login

@@ -25,6 +25,12 @@ done
 [ -z "$SCRIPT_SRC" ] && { echo "[FAIL] linux/horizon-cli.sh not found"; exit 1; }
 echo "[ OK ] Script source: $SCRIPT_SRC"
 
+# Version file — prefer next to the .sh, fall back to repo root
+VERSION_SRC=""
+for c in "$LINUX_DIR/.version.txt" "$SCRIPT_DIR/.version.txt"; do
+    [ -f "$c" ] && { VERSION_SRC="$c"; break; }
+done
+
 ICON_SRC="$SCRIPT_DIR/icon/horizontui.png"
 [ -f "$ICON_SRC" ] || ICON_SRC="$SCRIPT_DIR/windows/icon/horizontui.png"
 
@@ -139,6 +145,16 @@ cp -f -- "$SCRIPT_SRC" "$DEST_SCRIPT"
 head -1 "$DEST_SCRIPT" | grep -q '^#!' || sed -i '1i #!/usr/bin/env bash' "$DEST_SCRIPT"
 chmod +x "$DEST_SCRIPT"
 echo "[ OK ] Installed: $DEST_SCRIPT"
+
+# ---------- 3b. Copy .version.txt next to the installed script ----------
+DEST_VER="$DEST_DIR/.version.txt"
+if [ -n "$VERSION_SRC" ] && [ -f "$VERSION_SRC" ]; then
+    cp -f -- "$VERSION_SRC" "$DEST_VER"
+    VER_VAL="$(tr -d '\r\n[:space:]' < "$DEST_VER")"
+    echo "[ OK ] Copied version file ($VER_VAL) to: $DEST_VER"
+else
+    echo "[WARN] .version.txt not found — TUI will start at v0.0.0 and self-update on first run."
+fi
 
 # ---------- 4. Icon ----------
 ICON_PATH=""
@@ -260,6 +276,9 @@ grep -c 'pwsh' "$FISH_DIR/config.fish" 2>/dev/null | \
     echo "      no stale fish autoload function"
 [ -x "$WRAPPER" ] && echo "      wrapper executable:   yes" || echo "      wrapper executable:   NO"
 [ -f "$DEST_SCRIPT" ] && echo "      script installed:     yes" || echo "      script installed:     NO"
+[ -f "$DEST_VER" ] && \
+    echo "      version file:         yes ($(tr -d '\r\n[:space:]' < "$DEST_VER"))" || \
+    echo "      version file:         NO (TUI will self-update)"
 
 echo ""
 echo "========================================================"

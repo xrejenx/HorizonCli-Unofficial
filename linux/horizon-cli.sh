@@ -16,11 +16,11 @@ LAUNCHER_VERSION=""
 
 # ── Version state ─────────────────────────────────────────────
 CLI_VERSION="0.0.0"
-VERSION_FILE="$(dirname "$0")/.version.txt"
+# Resolve .version.txt relative to the script itself (works even via wrapper / symlink)
+SCRIPT_SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+VERSION_FILE="$(dirname "$SCRIPT_SELF")/.version.txt"
 CLI_REPO="xrejenx/HorizonCli-Unofficial"
 UPDATE_URL="https://github.com/${CLI_REPO}"
-WINDOWS_ZIP_URL="${UPDATE_URL}/horizon-cli-win.zip"
-LINUX_TAR_URL="${UPDATE_URL}/horizon-cli-linux.tar.gz"
 HORIZON_DL_URL="https://playhorizon.dev/download"
 REMOTE_VERSION=""
 
@@ -287,7 +287,7 @@ write_launcher_context() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Logging helpers (ported from .ps1)
+# Logging helpers
 # ─────────────────────────────────────────────────────────────
 format_hz_args() {
     local out=""
@@ -319,7 +319,7 @@ write_hz_log_header() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Execution (ported from .ps1: URL auto-open + captured output)
+# Execution
 # ─────────────────────────────────────────────────────────────
 run_hz() {
     write_hz_log_header "$@"
@@ -379,7 +379,7 @@ run_hz_silent() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-update: TUI (tar.gz)
+# Auto-update: TUI
 # ─────────────────────────────────────────────────────────────
 version_compare() {
     local IFS=.
@@ -400,43 +400,78 @@ update_launcher() {
         return 0
     fi
 
-    local remote_ver
-    remote_ver=$(curl -sfL "${UPDATE_URL}/version.txt" 2>/dev/null) || {
+    # Discover latest release tag via GitHub's "latest" redirect (no API / JSON needed)
+    local latest_url remote_ver
+    latest_url=$(curl -sfIL -o /dev/null -w '%{url_effective}' \
+        "https://github.com/${CLI_REPO}/releases/latest" 2>/dev/null) || latest_url=""
+    if [[ -z "$latest_url" || "$latest_url" != *"/tag/"* ]]; then
         warn "Could not fetch remote version. Skipping TUI update check."
         return 0
-    }
-    REMOTE_VERSION="${remote_ver//[[:space:]]/}"
+    fi
+    remote_ver="${latest_url##*/}"
+    remote_ver="${remote_ver#v}"
+    remote_ver="${remote_ver//[[:space:]]/}"
+    if [[ -z "$remote_ver" ]]; then
+        warn "Could not parse remote version. Skipping TUI update check."
+        return 0
+    fi
+    REMOTE_VERSION="$remote_ver"
 
     version_compare "$CLI_VERSION" "$REMOTE_VERSION"
     local cmp=$?
     if [[ "$force" != "true" && $cmp -ge 0 ]]; then return 0; fi
 
     echo -e "${CYAN}Updating Horizon TUI from ${CLI_VERSION} → ${REMOTE_VERSION}...${NC}"
-    local tmpdir
+    local tmpdir archive new_bin
     tmpdir=$(mktemp -d)
-    local archive new_bin
-    archive="$tmpdir/horizon-cli-linux.tar.gz"
-    if ! curl -sfL -o "$archive" "$LINUX_TAR_URL"; then
-        err "TUI download failed."; rm -rf "$tmpdir"; return 1
+
+    # Asset naming follows the release layout: Horizon-tui-<version>.(zip|tar.gz)
+    local zip_url="https://github.com/${CLI_REPO}/releases/download/v${REMOTE_VERSION}/Horizon-tui-${REMOTE_VERSION}.zip"
+    local tgz_url="https://github.com/${CLI_REPO}/releases/download/v${REMOTE_VERSION}/Horizon-tui-${REMOTE_VERSION}.tar.gz"
+
+    archive="$tmpdir/horizon-tui.zip"
+    if ! curl -sfL -o "$archive" "$zip_url"; then
+        archive="$tmpdir/horizon-tui.tar.gz"
+        if ! curl -sfL -o "$archive" "$tgz_url"; then
+            err "TUI download failed (tried .zip and .tar.gz)."
+            rm -rf "$tmpdir"; return 1
+        fi
     fi
-    tar -xzf "$archive" -C "$tmpdir"
-    new_bin=$(find "$tmpdir" -type f -name 'horizon-cli.sh' | head -1)
-    [[ -z "$new_bin" ]] && new_bin=$(find "$tmpdir" -type f -name 'horizon-cli*' ! -name '*.tar.gz' | head -1)
+
+    case "$archive" in
+        *.zip)
+            if ! command -v unzip >/dev/null 2>&1; then
+                err "unzip not installed, cannot extract TUI zip."
+                rm -rf "$tmpdir"; return 1
+            fi
+            unzip -q "$archive" -d "$tmpdir" 2>/dev/null || {
+                err "Failed to extract TUI zip."
+                rm -rf "$tmpdir"; return 1
+            }
+            ;;
+        *.tar.gz|*.tgz)
+            tar -xzf "$archive" -C "$tmpdir"
+            ;;
+    esac
+
+    new_bin=$(find "$tmpdir" -type f -name 'horizon-cli.sh' ! -name '*.tar.gz' ! -name '*.zip' | head -1)
+    [[ -z "$new_bin" ]] && new_bin=$(find "$tmpdir" -type f -name 'horizon-cli*' ! -name '*.tar.gz' ! -name '*.zip' | head -1)
     if [[ -z "$new_bin" ]]; then
         err "horizon-cli.sh not found in TUI archive."
         rm -rf "$tmpdir"; return 1
     fi
-    cp -f "$new_bin" "$0"
-    chmod +x "$0"
+
+    cp -f "$new_bin" "$SCRIPT_SELF"
+    chmod +x "$SCRIPT_SELF"
     echo "$REMOTE_VERSION" > "$VERSION_FILE"
     CLI_VERSION="$REMOTE_VERSION"
-    ok "TUI updated."
+    ok "TUI updated to $REMOTE_VERSION."
     rm -rf "$tmpdir"
     return 0
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-update: Horizon launcher binary (ported from .ps1)
+# Auto-update: Horizon launcher binary
 # ─────────────────────────────────────────────────────────────
 check_file_type() {
     local file="$1"
@@ -446,7 +481,7 @@ check_file_type() {
         1f8b*)     echo "gzip" ;;
         504b*)     echo "zip"  ;;
         7f454c46*) echo "elf"  ;;
-        4d5a*)     echo "exe"  ;;  # MZ — Windows binary
+        4d5a*)     echo "exe"  ;;
         *)         echo "unknown" ;;
     esac
 }
@@ -468,50 +503,55 @@ update_horizon_launcher() {
 
     local ftype
     ftype=$(check_file_type "$dl")
+
+    # Extract candidate binary first (never overwrite the live one until verified)
+    local extracted_bin=""
     case "$ftype" in
         gzip)
             local tarball="$tmp/horizon.tar.gz"
             mv "$dl" "$tarball"
             tar -xzf "$tarball" -C "$tmp"
-            local newbin
-            newbin=$(find "$tmp" -type f -name 'horizon-launcher*' ! -name '*.gz' ! -name '*.tar' | head -1)
-            if [[ -n "$newbin" ]]; then
-                chmod +x "$newbin"
-                cp -f "$newbin" "$HORIZON_EXE"
-                chmod +x "$HORIZON_EXE"
-                ok "Horizon launcher updated."
-            else
-                warn "Could not find horizon-launcher inside tar."
-            fi
+            extracted_bin=$(find "$tmp" -type f -name 'horizon-launcher*' ! -name '*.gz' ! -name '*.tar' | head -1)
             ;;
         zip)
             local zpath="$tmp/horizon.zip"
             mv "$dl" "$zpath"
             unzip -q "$zpath" -d "$tmp" 2>/dev/null
-            local newbin
-            newbin=$(find "$tmp" -type f -name 'horizon-launcher*' | head -1)
-            if [[ -n "$newbin" ]]; then
-                chmod +x "$newbin"
-                cp -f "$newbin" "$HORIZON_EXE"
-                chmod +x "$HORIZON_EXE"
-                ok "Horizon launcher updated."
-            else
-                warn "Could not find horizon-launcher inside zip."
-            fi
+            extracted_bin=$(find "$tmp" -type f -name 'horizon-launcher*' | head -1)
             ;;
         elf)
-            chmod +x "$dl"
-            cp -f "$dl" "$HORIZON_EXE"
-            chmod +x "$HORIZON_EXE"
-            ok "Horizon launcher updated."
+            extracted_bin="$dl"
             ;;
         exe)
             warn "Server returned a Windows .exe — skipping on Linux."
+            rm -rf "$tmp"
+            return 0
             ;;
         *)
             warn "Unknown launcher file type. Skipping."
+            rm -rf "$tmp"
+            return 0
             ;;
     esac
+
+    if [[ -z "$extracted_bin" || ! -f "$extracted_bin" ]]; then
+        warn "Could not extract horizon-launcher from download."
+        rm -rf "$tmp"
+        return 0
+    fi
+
+    # ── Byte-compare with the currently installed binary ──────
+    # If it's identical, cancel the update (avoid pointless overwrite / touch).
+    if [[ -f "$HORIZON_EXE" ]] && cmp -s "$extracted_bin" "$HORIZON_EXE"; then
+        ok "Horizon launcher already up-to-date (identical binary). Skipping."
+        rm -rf "$tmp"
+        return 0
+    fi
+
+    chmod +x "$extracted_bin"
+    cp -f "$extracted_bin" "$HORIZON_EXE"
+    chmod +x "$HORIZON_EXE"
+    ok "Horizon launcher updated."
 
     rm -rf "$tmp"
 }
@@ -728,7 +768,7 @@ page_create_instance() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Versions Page (Management) — has refresh/r now
+# Versions Page (Management)
 # ─────────────────────────────────────────────────────────────
 page_versions() {
     local installed_json all_json
@@ -1288,7 +1328,7 @@ EOF
 }
 
 # ─────────────────────────────────────────────────────────────
-# Instances page — has refresh/r now
+# Instances page
 # ─────────────────────────────────────────────────────────────
 page_instances() {
     while true; do
@@ -1387,7 +1427,7 @@ select_instance() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Servers page — has refresh/r now
+# Servers page
 # ─────────────────────────────────────────────────────────────
 page_servers() {
     while true; do
@@ -2053,7 +2093,7 @@ page_mod_browser() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Main menu — has `where` and launcher version
+# Main menu
 # ─────────────────────────────────────────────────────────────
 page_main_menu() {
     while true; do
@@ -2205,7 +2245,7 @@ show_sign_in_failure_help() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Login — has `where`
+# Login
 # ─────────────────────────────────────────────────────────────
 page_login() {
     while true; do
@@ -2295,7 +2335,7 @@ page_login() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Main Flow — has startup banner, get_launcher_version, launcher update
+# Main Flow
 # ─────────────────────────────────────────────────────────────
 main() {
     locate_launcher || { echo "Cannot find $PROGRAM_NAME"; exit 1; }

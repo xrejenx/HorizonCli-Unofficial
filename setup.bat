@@ -10,6 +10,10 @@ if not exist "%SCRIPT_SRC%" set "SCRIPT_SRC=%WIN_DIR%\horizon-cli_BXE38Z.ps1"
 set "ICON_SRC=%~dp0icon\horizontui.png"
 if not exist "%ICON_SRC%" set "ICON_SRC=%WIN_DIR%\icon\horizontui.png"
 
+:: Version file — prefer next to the .ps1, fall back to repo root
+set "VER_SRC=%WIN_DIR%\.version.txt"
+if not exist "%VER_SRC%" set "VER_SRC=%~dp0.version.txt"
+
 if not exist "%SCRIPT_SRC%" (
     echo [FAIL] Could not find horizon-cli.ps1 inside "%WIN_DIR%\"!
     pause
@@ -29,7 +33,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "Set-Content -LiteralPath '%TEMP_PS1%' -Value $lines[($idx+1)..($lines.Length-1)] -Encoding UTF8"
 
 :: --- Run the extracted PowerShell installer ---
-powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP_PS1%" -ScriptSrc "%SCRIPT_SRC%" -IconSrc "%ICON_SRC%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP_PS1%" -ScriptSrc "%SCRIPT_SRC%" -IconSrc "%ICON_SRC%" -VersionSrc "%VER_SRC%"
 set "EXIT_CODE=%errorlevel%"
 del "%TEMP_PS1%" 2>nul
 
@@ -48,7 +52,11 @@ pause
 goto :EOF
 
 ### __PS1_START__ ###
-param([string]$ScriptSrc, [string]$IconSrc)
+param(
+    [string]$ScriptSrc,
+    [string]$IconSrc,
+    [string]$VersionSrc = ""
+)
 
 $ErrorActionPreference = 'Stop'
 $prog = 'horizon-launcher'
@@ -130,6 +138,24 @@ New-Item -ItemType Directory -Path $destDir -Force | Out-Null
 $destPs1 = Join-Path $destDir 'horizon-cli.ps1'
 Copy-Item -LiteralPath $ScriptSrc -Destination $destPs1 -Force
 Write-Host "[ OK ] Copied script to: $destPs1" -ForegroundColor Green
+
+# 4b. Copy .version.txt so the TUI can read its own version from the install dir
+$destVer = Join-Path $destDir '.version.txt'
+if ($VersionSrc -and (Test-Path -LiteralPath $VersionSrc -PathType Leaf)) {
+    Copy-Item -LiteralPath $VersionSrc -Destination $destVer -Force
+    $verVal = (Get-Content -LiteralPath $destVer -Raw).Trim()
+    Write-Host "[ OK ] Copied version file ($verVal) to: $destVer" -ForegroundColor Green
+} else {
+    # Fall back: try next to the source script
+    $altVer = Join-Path (Split-Path -Parent $ScriptSrc) '.version.txt'
+    if (Test-Path -LiteralPath $altVer -PathType Leaf) {
+        Copy-Item -LiteralPath $altVer -Destination $destVer -Force
+        $verVal = (Get-Content -LiteralPath $destVer -Raw).Trim()
+        Write-Host "[ OK ] Copied version file ($verVal) to: $destVer" -ForegroundColor Green
+    } else {
+        Write-Host '[WARN] .version.txt not found — TUI will start at v0.0.0 and self-update on first run.' -ForegroundColor Yellow
+    }
+}
 
 # 5. Convert horizontui.png to .ico for Windows shortcuts
 $icoDest = Join-Path $destDir 'horizontui.ico'

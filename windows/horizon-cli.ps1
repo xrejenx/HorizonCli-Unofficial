@@ -343,6 +343,20 @@ function Get-RemoteTuiVersion {
 }
 
 # ─────────────────────────────────────────────────────────────
+# File-identity helper (SHA256)
+# ─────────────────────────────────────────────────────────────
+function Test-SameFile {
+    param([string]$Path1, [string]$Path2)
+    if (-not (Test-Path -LiteralPath $Path1 -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $Path2 -PathType Leaf)) { return $false }
+    try {
+        $h1 = (Get-FileHash -LiteralPath $Path1 -Algorithm SHA256).Hash
+        $h2 = (Get-FileHash -LiteralPath $Path2 -Algorithm SHA256).Hash
+        return ($h1 -eq $h2)
+    } catch { return $false }
+}
+
+# ─────────────────────────────────────────────────────────────
 # TUI auto-update (GitHub releases / tags)
 # ─────────────────────────────────────────────────────────────
 function Test-TuiUpdate {
@@ -359,7 +373,8 @@ function Test-TuiUpdate {
 
     Write-Host "${script:CYAN}Updating Horizon TUI from '$($script:CLI_VERSION)' -> '$remote'...${script:NC}"
 
-    $zipUrl = "https://github.com/$($script:CLI_REPO)/releases/download/v$remote/horizon-tui-$remote.zip"
+    # Asset naming follows the release layout: Horizon-tui-<version>.zip
+    $zipUrl = "https://github.com/$($script:CLI_REPO)/releases/download/v$remote/Horizon-tui-$remote.zip"
     $tmp = Join-Path $env:TEMP "horizon-tui-update-$(Get-Random)"
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
@@ -425,6 +440,10 @@ function Update-HorizonLauncher {
             $newBin = Get-ChildItem -Path $tmp -Filter "horizon-launcher*" -File -Recurse |
                       Where-Object { $_.Extension -notin '.gz', '.tar' } | Select-Object -First 1
             if ($newBin) {
+                if (Test-SameFile $newBin.FullName $script:HORIZON_EXE) {
+                    Write-Host "${script:GREEN}Horizon launcher already up-to-date (identical binary). Skipping.${script:NC}"
+                    return
+                }
                 Copy-Item -LiteralPath $newBin.FullName -Destination $script:HORIZON_EXE -Force
                 Write-Host "${script:GREEN}Horizon launcher updated.${script:NC}"
             } else {
@@ -436,6 +455,10 @@ function Update-HorizonLauncher {
             Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
             $newExe = Get-ChildItem -Path $tmp -Filter "horizon-launcher*" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($newExe) {
+                if (Test-SameFile $newExe.FullName $script:HORIZON_EXE) {
+                    Write-Host "${script:GREEN}Horizon launcher already up-to-date (identical binary). Skipping.${script:NC}"
+                    return
+                }
                 Copy-Item -LiteralPath $newExe.FullName -Destination $script:HORIZON_EXE -Force
                 Write-Host "${script:GREEN}Horizon launcher updated.${script:NC}"
             } else {
@@ -457,17 +480,7 @@ function Update-HorizonLauncher {
 
 # ─────────────────────────────────────────────────────────────
 # Execution Functions
-#
-# horizon-launcher.exe is a Windows GUI-subsystem binary. When invoked
-# with plain `& $exe args` (or `$out = & $exe args 2>&1`), PowerShell
-# can return immediately without waiting and without capturing stdout.
-# Two reliable patterns:
-#   * Invoke-Hz       → pipeline (`| ForEach-Object { ... }`) so PowerShell
-#                       waits and streams stdout live (works for play/sign-in).
-#   * Invoke-HzSilent → System.Diagnostics.Process with RedirectStandardOutput
-#                       = $true (a real OS pipe, waits for EOF, always captures).
 # ─────────────────────────────────────────────────────────────
-
 function Format-HzArgs {
     param([string[]]$HzArgs)
     if ($null -eq $HzArgs -or $HzArgs.Count -eq 0) { return "" }
@@ -500,7 +513,6 @@ function Invoke-Hz {
     Push-Location $script:HORIZON_DIR
     try {
         $captured = New-Object System.Collections.ArrayList
-        # Pipeline forces PS to wait for GUI-subsystem apps and stream stdout live.
         & $script:HORIZON_EXE @HzArgs 2>&1 | ForEach-Object {
             $line = "$_"
             Write-Host $line
@@ -526,10 +538,6 @@ function Invoke-HzSilent {
 
     Write-HzLogHeader $HzArgs
 
-    # ── Robust capture for GUI-subsystem binaries ──────────────
-    # Use System.Diagnostics.Process with explicit redirection. This creates
-    # a real OS pipe; PowerShell has no choice but to wait for EOF. The
-    # async ReadToEnd calls prevent stdout/stderr deadlocks.
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName               = $script:HORIZON_EXE
     $psi.WorkingDirectory       = $script:HORIZON_DIR
@@ -2369,10 +2377,7 @@ function Page-MainMenu {
 # ─────────────────────────────────────────────────────────────
 # Account detection (JSON-based)
 # ─────────────────────────────────────────────────────────────
-
-# Returns an array of account objects. Empty array => not signed in.
 function Get-AccountList {
-    # Preferred: account list --json (Invoke-HzSilent guarantees capture)
     $raw = Invoke-HzSilent account list --json
     if (-not [string]::IsNullOrWhiteSpace($raw)) {
         $i = $raw.IndexOfAny([char[]]'{[')
@@ -2389,7 +2394,6 @@ function Get-AccountList {
         }
     }
 
-    # Fallback: plain-text output for older launcher builds
     $plain = Invoke-HzSilent account list
     if ([string]::IsNullOrWhiteSpace($plain)) { return @() }
     if ($plain -match '(?i)not\s+signed\s+in' -or $plain -match '(?i)no\s+accounts') { return @() }
@@ -2530,7 +2534,6 @@ function Page-Login {
                 return
             }
 
-            # Re-check the account list — more reliable than parsing stdout.
             $after = @(Get-AccountList)
             if ($after.Count -gt 0) {
                 Write-Host "${script:GREEN}Sign-in successful.${script:NC}"
@@ -2564,8 +2567,6 @@ function Main {
 
     Get-LauncherVersion | Out-Null
 
-    # Print launcher context once at startup so the user sees exactly
-    # which exe / folder everything will execute from.
     Clear-Screen
     Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
     Write-Host "${script:BOLD}${script:PURPLE}  Horizon CLI${script:NC}"

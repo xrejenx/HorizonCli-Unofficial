@@ -8,16 +8,20 @@ SELECTED_INSTANCE=""
 SELECTED_PATH=""
 SELECTED_SERVER=""
 IS_JAVA_INSTANCE="false"
+HORIZON_DIR=""
+HORIZON_EXE=""
 HORIZON_LOG=""
+LAST_HZ_OUTPUT=""
+LAUNCHER_VERSION=""
 
-# ─────────────────────────────────────────────────────────────
-# Auto-update state
-# ─────────────────────────────────────────────────────────────
+# ── Version state ─────────────────────────────────────────────
 CLI_VERSION="0.0.0"
 VERSION_FILE="$(dirname "$0")/.version.txt"
-UPDATE_URL="https://github.com/xrejenx/HorizonCli-Unofficial"    #
+CLI_REPO="xrejenx/HorizonCli-Unofficial"
+UPDATE_URL="https://github.com/${CLI_REPO}"
 WINDOWS_ZIP_URL="${UPDATE_URL}/horizon-cli-win.zip"
 LINUX_TAR_URL="${UPDATE_URL}/horizon-cli-linux.tar.gz"
+HORIZON_DL_URL="https://playhorizon.dev/download"
 REMOTE_VERSION=""
 
 if [[ -f "$VERSION_FILE" ]]; then
@@ -42,42 +46,32 @@ ok()   { echo -e "${GREEN}[ OK ]${NC} $*"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
 err()  { echo -e "${RED}[FAIL]${NC} $*" >&2; }
 
-# ─────────────────────────────────────────────────────────────
-# Screen clear
-# ─────────────────────────────────────────────────────────────
 clear_screen() {
     printf '\033[3J\033[H\033[2J'
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-install dependencies (jq, less, zenity)
+# Auto-install dependencies (jq, less, zenity) — Linux-only upside
 # ─────────────────────────────────────────────────────────────
 ensure_dependencies() {
-    if [[ "${HORIZON_NO_AUTOINSTALL:-0}" == "1" ]]; then
-        return 0
-    fi
+    if [[ "${HORIZON_NO_AUTOINSTALL:-0}" == "1" ]]; then return 0; fi
 
     local -a missing=()
     command -v jq >/dev/null 2>&1 || missing+=("jq")
     command -v less >/dev/null 2>&1 || missing+=("less")
-    
     if ! command -v zenity >/dev/null 2>&1 \
         && ! command -v kdialog >/dev/null 2>&1 \
         && ! command -v yad >/dev/null 2>&1 \
         && ! command -v qarma >/dev/null 2>&1; then
         missing+=("zenity")
     fi
-
-    if [[ ${#missing[@]} -eq 0 ]]; then
-        return 0
-    fi
+    if [[ ${#missing[@]} -eq 0 ]]; then return 0; fi
 
     echo -e "${YELLOW}[WARN]${NC} Missing required packages: ${BOLD}${missing[*]}${NC}"
     echo -e "${CYAN}[INFO]${NC} Trying to install them automatically..."
 
     local pm="" install_cmd=""
     local -a pkgs=()
-    
     if command -v pacman >/dev/null 2>&1; then
         pm="pacman"; pkgs=("jq" "less" "zenity"); install_cmd="pacman -S --noconfirm --needed"
     elif command -v apt-get >/dev/null 2>&1; then
@@ -103,8 +97,8 @@ ensure_dependencies() {
     fi
 
     if [[ -z "$pm" ]]; then
-        echo -e "${RED}[FAIL]${NC} Could not detect a package manager."
-        echo -e "${YELLOW}Please manually install: ${missing[*]}${NC}"
+        err "Could not detect a package manager."
+        warn "Please manually install: ${missing[*]}"
         sleep 3
         return 1
     fi
@@ -112,26 +106,20 @@ ensure_dependencies() {
     local sudo_cmd=""
     if [[ "$pm" != "nix" && "$pm" != "brew" ]]; then
         if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-            if command -v sudo >/dev/null 2>&1; then
-                sudo_cmd="sudo"
-            elif command -v doas >/dev/null 2>&1; then
-                sudo_cmd="doas"
-            else
-                echo -e "${RED}[FAIL]${NC} Need root / sudo / doas to install packages."
-                sleep 3
-                return 1
-            fi
+            if command -v sudo >/dev/null 2>&1; then sudo_cmd="sudo"
+            elif command -v doas >/dev/null 2>&1; then sudo_cmd="doas"
+            else err "Need root / sudo / doas to install packages."; sleep 3; return 1; fi
         fi
     fi
 
     echo -e "${CYAN}[INFO]${NC} Running: ${BOLD}${sudo_cmd:+$sudo_cmd }$install_cmd ${pkgs[*]}${NC}"
     if $sudo_cmd $install_cmd "${pkgs[@]}"; then
-        echo -e "${GREEN}[ OK ]${NC} Dependencies installed successfully."
+        ok "Dependencies installed successfully."
         sleep 1
         return 0
     else
-        echo -e "${RED}[FAIL]${NC} Auto-install failed."
-        echo -e "${YELLOW}Please manually install: ${missing[*]}${NC}"
+        err "Auto-install failed."
+        warn "Please manually install: ${missing[*]}"
         sleep 3
         return 1
     fi
@@ -150,49 +138,30 @@ gui_save_file() {
 
     if command -v zenity >/dev/null 2>&1; then
         zenity --file-selection --save --confirm-overwrite \
-            --title="$title" \
-            --filename="$initial" \
-            --file-filter="$filter_label | $filter_pattern" \
-            2>/dev/null
+            --title="$title" --filename="$initial" \
+            --file-filter="$filter_label | $filter_pattern" 2>/dev/null
         return
     fi
-
     if command -v kdialog >/dev/null 2>&1; then
-        kdialog --title "$title" \
-            --getsavefilename "$initial" \
-            "$filter_pattern|$filter_label" \
-            2>/dev/null
+        kdialog --title "$title" --getsavefilename "$initial" "$filter_pattern|$filter_label" 2>/dev/null
         return
     fi
-
     if command -v yad >/dev/null 2>&1; then
-        yad --file-selection --save --title="$title" \
-            --filename="$initial" \
-            --file-filter="$filter_label | $filter_pattern" \
-            2>/dev/null
+        yad --file-selection --save --title="$title" --filename="$initial" \
+            --file-filter="$filter_label | $filter_pattern" 2>/dev/null
         return
     fi
-
     if command -v qarma >/dev/null 2>&1; then
-        qarma --file-selection --save --title="$title" \
-            --filename="$initial" \
-            --file-filter="$filter_label | $filter_pattern" \
-            2>/dev/null
+        qarma --file-selection --save --title="$title" --filename="$initial" \
+            --file-filter="$filter_label | $filter_pattern" 2>/dev/null
         return
     fi
 
-    echo -e "${YELLOW}No GUI file dialog available.${NC}" >&2
-    echo -e "${YELLOW}  Press Enter to accept the default, or type 'exit' to cancel.${NC}" >&2
+    warn "No GUI file dialog available." >&2
     echo -en "${BOLD}${CYAN}Save path (default: $initial): ${NC}" >&2
     local ans
-    if ! read -r ans; then
-        echo ""
-        return
-    fi
-    if [[ "$ans" == "exit" || "$ans" == "Exit" ]]; then
-        echo ""
-        return
-    fi
+    if ! read -r ans; then echo ""; return; fi
+    [[ "$ans" == "exit" || "$ans" == "Exit" ]] && { echo ""; return; }
     echo "${ans:-$initial}"
 }
 
@@ -278,7 +247,7 @@ locate_launcher() {
     if [[ -z "$HORIZON_DIR" ]]; then
         if search_from_root; then save_path; elif prompt_for_path; then save_path; else exit 1; fi
     fi
-    
+
     HORIZON_LOG="$HORIZON_DIR/horizoncli_log.txt"
     if [[ ! -f "$HORIZON_LOG" ]]; then
         echo "=== Horizon CLI Execution Log ===" > "$HORIZON_LOG"
@@ -286,9 +255,132 @@ locate_launcher() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-update
+# Launcher version + context display
 # ─────────────────────────────────────────────────────────────
-# Returns 0 if $1 == $2, 1 if $1 < $2, 2 if $1 > $2
+get_launcher_version() {
+    LAUNCHER_VERSION=""
+    [[ -x "$HORIZON_EXE" ]] || return 0
+    local out
+    for flag in --version -V; do
+        out=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" "$flag" 2>&1 | head -1 )
+        if [[ -n "$out" ]]; then
+            LAUNCHER_VERSION="$out"
+            return 0
+        fi
+    done
+}
+
+write_launcher_context() {
+    local compact="${1:-false}"
+    if [[ "$compact" == "true" ]]; then
+        echo -e "${DIM}  exe: $HORIZON_EXE${NC}"
+        echo -e "${DIM}  cwd: $HORIZON_DIR${NC}"
+        return
+    fi
+    echo -e "${BOLD}Launcher context:${NC}"
+    echo -e "  ${CYAN}Executable:${NC}  $HORIZON_EXE"
+    echo -e "  ${CYAN}Working dir:${NC} $HORIZON_DIR"
+    echo -e "  ${CYAN}Log file:${NC}    $HORIZON_LOG"
+    echo -e "  ${CYAN}Config:${NC}      $CONFIG_FILE"
+    [[ -n "$LAUNCHER_VERSION" ]] && echo -e "  ${CYAN}Launcher:${NC}    $LAUNCHER_VERSION"
+    [[ -n "$CLI_VERSION" ]]      && echo -e "  ${CYAN}TUI:${NC}         $CLI_VERSION"
+}
+
+# ─────────────────────────────────────────────────────────────
+# Logging helpers (ported from .ps1)
+# ─────────────────────────────────────────────────────────────
+format_hz_args() {
+    local out=""
+    local a
+    for a in "$@"; do
+        if [[ "$a" =~ [[:space:]\"] ]]; then
+            out+="\"${a//\"/\\\"}\" "
+        else
+            out+="$a "
+        fi
+    done
+    printf '%s' "${out% }"
+}
+
+write_hz_log_header() {
+    local ts
+    ts=$(date '+%Y-%m-%d %H:%M:%S')
+    local cmd
+    cmd=$(format_hz_args "$@")
+    local sep="════════════════════════════════════════════════════════════"
+    {
+        printf '\n%s\n' "$sep"
+        printf '[%s]\n' "$ts"
+        printf '  EXE: %s\n' "$HORIZON_EXE"
+        printf '  CWD: %s\n' "$HORIZON_DIR"
+        printf '  CMD: %s %s\n' "$PROGRAM_NAME" "$cmd"
+        printf '────────────────────────────────────────────────────────────\n'
+    } >> "$HORIZON_LOG"
+}
+
+# ─────────────────────────────────────────────────────────────
+# Execution (ported from .ps1: URL auto-open + captured output)
+# ─────────────────────────────────────────────────────────────
+run_hz() {
+    write_hz_log_header "$@"
+    LAST_HZ_OUTPUT=""
+
+    local tmp_out
+    tmp_out=$(mktemp)
+    local code=0
+    local -a opened=()
+
+    (
+        cd "$HORIZON_DIR" || exit 1
+        exec "./$PROGRAM_NAME" "$@"
+    ) 2>&1 | while IFS= read -r line; do
+        printf '%s\n' "$line"
+        printf '%s\n' "$line" >> "$tmp_out"
+        if [[ "$line" =~ (https://[^[:space:]]+) ]]; then
+            local url="${BASH_REMATCH[1]%[.,]}"
+            local seen=false
+            local u
+            for u in "${opened[@]}"; do
+                [[ "$u" == "$url" ]] && { seen=true; break; }
+            done
+            if ! $seen; then
+                opened+=("$url")
+                if command -v xdg-open >/dev/null 2>&1; then
+                    ( xdg-open "$url" >/dev/null 2>&1 & )
+                fi
+            fi
+        fi
+    done
+
+    code=${PIPESTATUS[0]}
+    LAST_HZ_OUTPUT="$(cat "$tmp_out")"
+    {
+        cat "$tmp_out"
+        printf '────────────────────────────────────────────────────────────\nEXIT: %s\n\n' "$code"
+    } >> "$HORIZON_LOG"
+    rm -f "$tmp_out"
+    return $code
+}
+
+run_hz_silent() {
+    write_hz_log_header "$@"
+    local out
+    out=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" "$@" 2>&1 )
+    local code=$?
+    LAST_HZ_OUTPUT="$out"
+    if [[ -n "$out" ]]; then
+        printf '%s\n' "$out" >> "$HORIZON_LOG"
+    else
+        echo "(no output)" >> "$HORIZON_LOG"
+    fi
+    printf '────────────────────────────────────────────────────────────\nEXIT: %s\n\n' "$code" >> "$HORIZON_LOG"
+    printf '%s\n' "$out"
+    return $code
+}
+
+# ─────────────────────────────────────────────────────────────
+# Auto-update: TUI (tar.gz)
+# ─────────────────────────────────────────────────────────────
 version_compare() {
     local IFS=.
     local i ver1=($1) ver2=($2)
@@ -303,94 +395,129 @@ version_compare() {
 
 update_launcher() {
     local force="${1:-false}"
-
     if ! command -v curl >/dev/null 2>&1; then
-        echo -e "${YELLOW}curl not found – skipping update check.${NC}"
+        warn "curl not found – skipping TUI update check."
         return 0
     fi
 
     local remote_ver
     remote_ver=$(curl -sfL "${UPDATE_URL}/version.txt" 2>/dev/null) || {
-        echo -e "${YELLOW}Could not fetch remote version. Skipping update check.${NC}"
+        warn "Could not fetch remote version. Skipping TUI update check."
         return 0
     }
     REMOTE_VERSION="${remote_ver//[[:space:]]/}"
 
     version_compare "$CLI_VERSION" "$REMOTE_VERSION"
     local cmp=$?
+    if [[ "$force" != "true" && $cmp -ge 0 ]]; then return 0; fi
 
-    if [[ "$force" != "true" && $cmp -ge 0 ]]; then
-        return 0
-    fi
-
-    echo -e "${CYAN}Updating Horizon CLI from ${CLI_VERSION} → ${REMOTE_VERSION}...${NC}"
-
+    echo -e "${CYAN}Updating Horizon TUI from ${CLI_VERSION} → ${REMOTE_VERSION}...${NC}"
     local tmpdir
     tmpdir=$(mktemp -d)
     local archive new_bin
-
-    if [[ "${OSTYPE:-}" == "msys" || "${OSTYPE:-}" == "cygwin" || "${OS:-}" == "Windows_NT" ]]; then
-        # ── Windows: download zip & extract ──────────────────────
-        archive="$tmpdir/horizon-cli-win.zip"
-        if ! curl -sfL -o "$archive" "$WINDOWS_ZIP_URL"; then
-            echo -e "${RED}Download failed.${NC}"; rm -rf "$tmpdir"; return 1
-        fi
-        unzip -q "$archive" -d "$tmpdir"
-        new_bin="$tmpdir/horizon-launcher.exe"
-        if [[ ! -f "$new_bin" ]]; then
-            echo -e "${RED}horizon-launcher.exe not found in archive.${NC}"
-            rm -rf "$tmpdir"; return 1
-        fi
-
-        local old_exe="${HORIZON_EXE}.old"
-        [[ -f "$old_exe" ]] && rm -f "$old_exe"
-        mv "$HORIZON_EXE" "$old_exe"
-        mv "$new_bin" "$HORIZON_EXE"
-        ( sleep 5 && rm -f "$old_exe" ) &
-    else
-        # ── Linux: download tar.gz, extract, replace ELF ─────────
-        archive="$tmpdir/horizon-cli-linux.tar.gz"
-        if ! curl -sfL -o "$archive" "$LINUX_TAR_URL"; then
-            echo -e "${RED}Download failed.${NC}"; rm -rf "$tmpdir"; return 1
-        fi
-        tar -xzf "$archive" -C "$tmpdir"
-        new_bin="$tmpdir/horizon-launcher"
-        if [[ ! -f "$new_bin" ]]; then
-            echo -e "${RED}horizon-launcher not found in archive.${NC}"
-            rm -rf "$tmpdir"; return 1
-        fi
-        mv "$new_bin" "$HORIZON_EXE"
-        chmod +x "$HORIZON_EXE"
+    archive="$tmpdir/horizon-cli-linux.tar.gz"
+    if ! curl -sfL -o "$archive" "$LINUX_TAR_URL"; then
+        err "TUI download failed."; rm -rf "$tmpdir"; return 1
     fi
-
+    tar -xzf "$archive" -C "$tmpdir"
+    new_bin=$(find "$tmpdir" -type f -name 'horizon-cli.sh' | head -1)
+    [[ -z "$new_bin" ]] && new_bin=$(find "$tmpdir" -type f -name 'horizon-cli*' ! -name '*.tar.gz' | head -1)
+    if [[ -z "$new_bin" ]]; then
+        err "horizon-cli.sh not found in TUI archive."
+        rm -rf "$tmpdir"; return 1
+    fi
+    cp -f "$new_bin" "$0"
+    chmod +x "$0"
     echo "$REMOTE_VERSION" > "$VERSION_FILE"
     CLI_VERSION="$REMOTE_VERSION"
-    echo -e "${GREEN}Update successful.${NC}"
+    ok "TUI updated."
     rm -rf "$tmpdir"
     return 0
 }
 
 # ─────────────────────────────────────────────────────────────
-# Execution Functions
+# Auto-update: Horizon launcher binary (ported from .ps1)
 # ─────────────────────────────────────────────────────────────
-run_hz() {
-    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-    echo -e "\n[$timestamp] \$ ./$PROGRAM_NAME $*" >> "$HORIZON_LOG"
-    ( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" "$@" 2>&1 | tee -a "$HORIZON_LOG" )
-    return ${PIPESTATUS[0]}
+check_file_type() {
+    local file="$1"
+    local header
+    header=$(head -c 4 "$file" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+    case "$header" in
+        1f8b*)     echo "gzip" ;;
+        504b*)     echo "zip"  ;;
+        7f454c46*) echo "elf"  ;;
+        4d5a*)     echo "exe"  ;;  # MZ — Windows binary
+        *)         echo "unknown" ;;
+    esac
 }
 
-run_hz_silent() {
-    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-    echo -e "\n[$timestamp] \$ ./$PROGRAM_NAME $*" >> "$HORIZON_LOG"
-    local out
-    out=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" "$@" 2>&1 )
-    echo "$out" >> "$HORIZON_LOG"
-    echo "$out"
+update_horizon_launcher() {
+    if [[ "${HORIZON_NO_LAUNCHER_UPDATE:-0}" == "1" ]]; then return 0; fi
+    if ! command -v curl >/dev/null 2>&1; then return 0; fi
+
+    echo -e "${CYAN}Checking for Horizon launcher update...${NC}"
+    local tmp
+    tmp=$(mktemp -d)
+    local dl="$tmp/horizon-dl"
+
+    if ! curl -sfL -o "$dl" "$HORIZON_DL_URL"; then
+        warn "Could not download Horizon launcher."
+        rm -rf "$tmp"
+        return 0
+    fi
+
+    local ftype
+    ftype=$(check_file_type "$dl")
+    case "$ftype" in
+        gzip)
+            local tarball="$tmp/horizon.tar.gz"
+            mv "$dl" "$tarball"
+            tar -xzf "$tarball" -C "$tmp"
+            local newbin
+            newbin=$(find "$tmp" -type f -name 'horizon-launcher*' ! -name '*.gz' ! -name '*.tar' | head -1)
+            if [[ -n "$newbin" ]]; then
+                chmod +x "$newbin"
+                cp -f "$newbin" "$HORIZON_EXE"
+                chmod +x "$HORIZON_EXE"
+                ok "Horizon launcher updated."
+            else
+                warn "Could not find horizon-launcher inside tar."
+            fi
+            ;;
+        zip)
+            local zpath="$tmp/horizon.zip"
+            mv "$dl" "$zpath"
+            unzip -q "$zpath" -d "$tmp" 2>/dev/null
+            local newbin
+            newbin=$(find "$tmp" -type f -name 'horizon-launcher*' | head -1)
+            if [[ -n "$newbin" ]]; then
+                chmod +x "$newbin"
+                cp -f "$newbin" "$HORIZON_EXE"
+                chmod +x "$HORIZON_EXE"
+                ok "Horizon launcher updated."
+            else
+                warn "Could not find horizon-launcher inside zip."
+            fi
+            ;;
+        elf)
+            chmod +x "$dl"
+            cp -f "$dl" "$HORIZON_EXE"
+            chmod +x "$HORIZON_EXE"
+            ok "Horizon launcher updated."
+            ;;
+        exe)
+            warn "Server returned a Windows .exe — skipping on Linux."
+            ;;
+        *)
+            warn "Unknown launcher file type. Skipping."
+            ;;
+    esac
+
+    rm -rf "$tmp"
 }
 
 # ─────────────────────────────────────────────────────────────
-# Version Selection UI (Used for Creating Instances)
+# Version Selection UI
 # ─────────────────────────────────────────────────────────────
 SELECTED_VERSION=""
 
@@ -405,20 +532,15 @@ fetch_and_select_version() {
 
     if command -v jq >/dev/null 2>&1; then
         mapfile -t installed_v < <(echo "$installed_json" | jq -r '.installed[]?' 2>/dev/null)
-    else
-        mapfile -t installed_v < <(echo "$installed_json" | awk -F'"' '/"installed": \[/ { in_arr=1; next } in_arr && /\]/ { in_arr=0 } in_arr { if ($2 != "") print $2 }')
-    fi
-
-    if command -v jq >/dev/null 2>&1; then
         mapfile -t available_v < <(echo "$all_json" | jq -r '.[]? | .tag' 2>/dev/null)
     else
-        mapfile -t available_v < <(echo "$all_json" | awk -F'"' '
-            /"tag":/ { print $4 }
-        ')
+        mapfile -t installed_v < <(echo "$installed_json" | awk -F'"' '/"installed": \[/ { in_arr=1; next } in_arr && /\]/ { in_arr=0 } in_arr { if ($2 != "") print $2 }')
+        mapfile -t available_v < <(echo "$all_json" | awk -F'"' '/"tag":/ { print $4 }')
     fi
 
     if [[ ${#installed_v[@]} -eq 0 && ${#available_v[@]} -eq 0 ]]; then
-        echo -e "${YELLOW}No versions found or failed to parse JSON output.${NC}"
+        warn "No versions found or failed to parse JSON output."
+        echo -e "${DIM}Tip: type 'where' from the login screen to inspect context.${NC}"
         sleep 2
         return 1
     fi
@@ -472,13 +594,11 @@ fetch_and_select_version() {
         fi
 
         echo "──────────────────────────────────────────────────────────────────"
-        if [[ -n "$search_filter" ]]; then
-            echo -e "${YELLOW}Active Search: $search_filter${NC}"
-        fi
+        [[ -n "$search_filter" ]] && echo -e "${YELLOW}Active Search: $search_filter${NC}"
         echo -e "${BOLD}Commands:${NC}"
         echo "  sel installed | sel available"
         echo "  search <term> | clear | Exit"
-        
+
         if [[ -z "$current_category" ]]; then
             echo -en "${BOLD}${CYAN}Select Version> ${NC}"
         else
@@ -488,48 +608,35 @@ fetch_and_select_version() {
         [[ -z "$v_cmd" ]] && continue
 
         if [[ "$v_cmd" == "Exit" || "$v_cmd" == "exit" || "$v_cmd" == "0" || "$v_cmd" == "cancel" ]]; then
-            SELECTED_VERSION=""
-            break
+            SELECTED_VERSION=""; break
         elif [[ "$v_cmd" =~ ^sel\ (.*) ]]; then
             local cat=$(echo "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')
             if [[ "$cat" == "installed" || "$cat" == "install" ]]; then current_category="installed"
             elif [[ "$cat" == "available" ]]; then current_category="available"
-            else echo -e "${RED}Invalid category.${NC}"; sleep 1; continue
-            fi
+            else echo -e "${RED}Invalid category.${NC}"; sleep 1; continue; fi
             search_filter=""
         elif [[ "$v_cmd" =~ ^search\ (.*) ]]; then
             search_filter="${BASH_REMATCH[1]}"
         elif [[ "$v_cmd" == "clear" ]]; then
-            search_filter=""
-            current_category=""
+            search_filter=""; current_category=""
         elif [[ -n "$current_category" ]]; then
             local -a target_list=()
-            if [[ "$current_category" == "installed" ]]; then target_list=("${i_filtered[@]}");
-            elif [[ "$current_category" == "available" ]]; then target_list=("${a_filtered[@]}");
+            if [[ "$current_category" == "installed" ]]; then target_list=("${i_filtered[@]}")
+            else target_list=("${a_filtered[@]}")
             fi
-
             if [[ "$v_cmd" =~ ^[0-9]+$ ]]; then
                 local idx=$((v_cmd - 1))
                 if (( idx >= 0 && idx < ${#target_list[@]} )); then
-                    SELECTED_VERSION="${target_list[$idx]}"
-                    break
+                    SELECTED_VERSION="${target_list[$idx]}"; break
                 else
                     echo -e "${RED}Invalid number.${NC}"; sleep 1
                 fi
             else
                 local found=0
                 for item in "${target_list[@]}"; do
-                    if [[ "$item" == "$v_cmd" ]]; then
-                        SELECTED_VERSION="$item"
-                        found=1
-                        break
-                    fi
+                    [[ "$item" == "$v_cmd" ]] && { SELECTED_VERSION="$item"; found=1; break; }
                 done
-                if (( found )); then
-                    break
-                else
-                    echo -e "${RED}Version not found.${NC}"; sleep 1
-                fi
+                (( found )) && break || { echo -e "${RED}Version not found.${NC}"; sleep 1; }
             fi
         else
             echo -e "${RED}Please select a category first (e.g., 'sel installed').${NC}"
@@ -565,9 +672,7 @@ page_create_instance() {
         echo -en "${BOLD}${CYAN}Instance Name: ${NC}"
         read -r inst_name
         if [[ -z "$inst_name" ]]; then
-            echo "Name cannot be empty."
-            sleep 1
-            continue
+            echo "Name cannot be empty."; sleep 1; continue
         fi
 
         local args=("instance" "create" "$inst_name")
@@ -587,7 +692,7 @@ page_create_instance() {
             echo -e "  ${YELLOW}4)${NC} Forge"
             echo -en "${BOLD}${CYAN}loader> ${NC}"
             read -r loader_choice
-            
+
             local loader=""
             case "$loader_choice" in
                 1) loader="fabric" ;;
@@ -601,20 +706,17 @@ page_create_instance() {
                 read -r mc_ver
                 args+=("--minecraft" "${mc_ver:-latest}" "--loader" "$loader")
             else
-                echo "Invalid loader."
-                sleep 1
-                continue
+                echo "Invalid loader."; sleep 1; continue
             fi
         fi
 
         clear_screen
         echo "Creating instance '$inst_name'..."
         run_hz "${args[@]}"
-        
+
         if [[ "$type_choice" == "1" && -n "$SELECTED_VERSION" ]]; then
             echo -e "${CYAN}Installing engine version '$SELECTED_VERSION' (if necessary)...${NC}"
             run_hz install "$SELECTED_VERSION" >/dev/null 2>&1 || true
-            
             echo -e "${CYAN}Setting instance '$inst_name' to version '$SELECTED_VERSION'...${NC}"
             run_hz instance version "$inst_name" "$SELECTED_VERSION"
         fi
@@ -626,7 +728,7 @@ page_create_instance() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Versions Page (Management)
+# Versions Page (Management) — has refresh/r now
 # ─────────────────────────────────────────────────────────────
 page_versions() {
     local installed_json all_json
@@ -639,9 +741,7 @@ page_versions() {
         if (( need_fetch )); then
             installed_json=$(run_hz_silent versions --installed --json)
             all_json=$(run_hz_silent versions --json)
-            
-            installed_v=()
-            available_v=()
+            installed_v=(); available_v=()
 
             if command -v jq >/dev/null 2>&1; then
                 mapfile -t installed_v < <(echo "$installed_json" | jq -r '.installed[]?' 2>/dev/null)
@@ -660,48 +760,38 @@ page_versions() {
 
         local -a i_filtered=()
         local -a a_filtered=()
-
         for v in "${installed_v[@]}"; do
-            if [[ -z "$search_filter" || "$v" == *"$search_filter"* ]]; then
-                i_filtered+=("$v")
-            fi
+            [[ -z "$search_filter" || "$v" == *"$search_filter"* ]] && i_filtered+=("$v")
         done
         for v in "${available_v[@]}"; do
-            if [[ -z "$search_filter" || "$v" == *"$search_filter"* ]]; then
-                a_filtered+=("$v")
-            fi
+            [[ -z "$search_filter" || "$v" == *"$search_filter"* ]] && a_filtered+=("$v")
         done
 
         echo -e "\n${BOLD}${CYAN}--- Installed ---${NC}"
-        if [[ ${#i_filtered[@]} -eq 0 ]]; then
-            echo "  (None)"
-        else
+        if [[ ${#i_filtered[@]} -eq 0 ]]; then echo "  (None)"; else
             for i in "${!i_filtered[@]}"; do
                 echo -e "  ${BOLD}[$((i+1))]${NC} ${YELLOW}${i_filtered[$i]}${NC} (Installed)"
             done
         fi
 
         echo -e "\n${BOLD}${GREEN}--- Available ---${NC}"
-        if [[ ${#a_filtered[@]} -eq 0 ]]; then
-            echo "  (None)"
-        else
+        if [[ ${#a_filtered[@]} -eq 0 ]]; then echo "  (None)"; else
             for i in "${!a_filtered[@]}"; do
                 echo -e "  ${BOLD}[$((i+1))]${NC} ${YELLOW}${a_filtered[$i]}${NC} (Available)"
             done
         fi
 
         echo "──────────────────────────────────────────────────────────────────"
-        if [[ -n "$search_filter" ]]; then
-            echo -e "${YELLOW}Active Search: $search_filter${NC}"
-        fi
+        [[ -n "$search_filter" ]] && echo -e "${YELLOW}Active Search: $search_filter${NC}"
         echo -e "${BOLD}Commands:${NC}"
         echo -e "  ${CYAN}prepare <id>${NC}     - Prepare an installed version"
         echo -e "  ${RED}remove -i <id>${NC}   - Remove an installed version"
         echo -e "  ${RED}remove -a <id>${NC}   - Remove an available version"
         echo -e "  ${CYAN}search <term>${NC}    - Filter the list"
         echo -e "  ${CYAN}clear${NC}            - Clear search filter"
+        echo -e "  ${CYAN}refresh (r)${NC}      - Re-fetch from launcher"
         echo -e "  ${YELLOW}Exit${NC}             - Return to main menu"
-        
+
         echo -en "${BOLD}${CYAN}Versions> ${NC}"
         read -r v_cmd
         [[ -z "$v_cmd" ]] && continue
@@ -710,6 +800,8 @@ page_versions() {
             break
         elif [[ "$v_cmd" == "clear" ]]; then
             search_filter=""
+        elif [[ "$v_cmd" == "refresh" || "$v_cmd" == "r" ]]; then
+            need_fetch=1
         elif [[ "$v_cmd" =~ ^search\ (.*) ]]; then
             search_filter="${BASH_REMATCH[1]}"
         elif [[ "$v_cmd" =~ ^prepare\ (.*) ]]; then
@@ -717,22 +809,13 @@ page_versions() {
             local resolved=""
             if [[ "$target" =~ ^[0-9]+$ ]]; then
                 local idx=$((target - 1))
-                if (( idx >= 0 && idx < ${#i_filtered[@]} )); then
-                    resolved="${i_filtered[$idx]}"
-                elif (( idx >= 0 && idx < ${#a_filtered[@]} )); then
-                    resolved="${a_filtered[$idx]}"
+                if (( idx >= 0 && idx < ${#i_filtered[@]} )); then resolved="${i_filtered[$idx]}"
+                elif (( idx >= 0 && idx < ${#a_filtered[@]} )); then resolved="${a_filtered[$idx]}"
                 fi
             else
-                for item in "${i_filtered[@]}"; do
-                    if [[ "$item" == "$target" ]]; then resolved="$item"; break; fi
-                done
-                if [[ -z "$resolved" ]]; then
-                    for item in "${a_filtered[@]}"; do
-                        if [[ "$item" == "$target" ]]; then resolved="$item"; break; fi
-                    done
-                fi
+                for item in "${i_filtered[@]}"; do [[ "$item" == "$target" ]] && { resolved="$item"; break; }; done
+                [[ -z "$resolved" ]] && for item in "${a_filtered[@]}"; do [[ "$item" == "$target" ]] && { resolved="$item"; break; }; done
             fi
-
             if [[ -n "$resolved" ]]; then
                 clear_screen
                 echo "Preparing version '$resolved'..."
@@ -740,41 +823,27 @@ page_versions() {
                 echo "──────────────────────────────────────────────────────────"
                 read -rp "Press Enter to return..."
             else
-                echo -e "${RED}Version '$target' not found in current list.${NC}"
-                sleep 2
+                echo -e "${RED}Version '$target' not found in current list.${NC}"; sleep 2
             fi
         elif [[ "$v_cmd" =~ ^remove\ (.*) ]]; then
             local cmd_args="${BASH_REMATCH[1]}"
-            local target=""
-            local type="installed"
-            
-            if [[ "$cmd_args" == -i\ * ]]; then
-                target="${cmd_args#-i }"
-            elif [[ "$cmd_args" == --installed\ * ]]; then
-                target="${cmd_args#--installed }"
-            elif [[ "$cmd_args" == -a\ * ]]; then
-                target="${cmd_args#-a }"
-                type="available"
-            elif [[ "$cmd_args" == --available\ * ]]; then
-                target="${cmd_args#--available }"
-                type="available"
-            else
-                target="$cmd_args"
+            local target=""; local type="installed"
+            if [[ "$cmd_args" == -i\ * ]]; then target="${cmd_args#-i }"
+            elif [[ "$cmd_args" == --installed\ * ]]; then target="${cmd_args#--installed }"
+            elif [[ "$cmd_args" == -a\ * ]]; then target="${cmd_args#-a }"; type="available"
+            elif [[ "$cmd_args" == --available\ * ]]; then target="${cmd_args#--available }"; type="available"
+            else target="$cmd_args"
             fi
 
             local resolved=""
             local -a check_list=()
-            if [[ "$type" == "installed" ]]; then check_list=("${i_filtered[@]}"); else check_list=("${a_filtered[@]}"); fi
+            [[ "$type" == "installed" ]] && check_list=("${i_filtered[@]}") || check_list=("${a_filtered[@]}")
 
             if [[ "$target" =~ ^[0-9]+$ ]]; then
                 local idx=$((target - 1))
-                if (( idx >= 0 && idx < ${#check_list[@]} )); then
-                    resolved="${check_list[$idx]}"
-                fi
+                (( idx >= 0 && idx < ${#check_list[@]} )) && resolved="${check_list[$idx]}"
             else
-                for item in "${check_list[@]}"; do
-                    if [[ "$item" == "$target" ]]; then resolved="$item"; break; fi
-                done
+                for item in "${check_list[@]}"; do [[ "$item" == "$target" ]] && { resolved="$item"; break; }; done
             fi
 
             if [[ -n "$resolved" ]]; then
@@ -785,27 +854,24 @@ page_versions() {
                 echo "──────────────────────────────────────────────────────────"
                 read -rp "Press Enter to return..."
             else
-                echo -e "${RED}Version '$target' not found in $type list.${NC}"
-                sleep 2
+                echo -e "${RED}Version '$target' not found in $type list.${NC}"; sleep 2
             fi
         else
-            echo -e "${RED}Unknown command.${NC}"
-            sleep 1
+            echo -e "${RED}Unknown command.${NC}"; sleep 1
         fi
     done
 }
 
 # ─────────────────────────────────────────────────────────────
-# Edit Instance Menu
+# Edit Instance
 # ─────────────────────────────────────────────────────────────
 page_edit_instance() {
     while true; do
         clear_screen
-        
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
         echo -e "${BOLD}${PURPLE}  Edit Instance: ${WHITE}$SELECTED_INSTANCE${NC}"
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
-        
+
         local instance_json
         instance_json=$(run_hz_silent instance list --json 2>/dev/null)
         if command -v jq >/dev/null 2>&1 && [[ -n "$instance_json" && "$instance_json" != *"error"* ]]; then
@@ -832,75 +898,55 @@ page_edit_instance() {
         echo -e "  ${CYAN}8)${NC} Edit instances.json (Raw)"
         echo -e "  ${RED}Exit)${NC} Cancel"
         echo "──────────────────────────────────────────────────────────────────"
-        
+
         echo -en "${BOLD}${CYAN}edit> ${NC}"
         read -r e_cmd
         [[ -z "$e_cmd" ]] && continue
 
         case "$e_cmd" in
             1)
-                echo -en "${BOLD}${CYAN}New Name: ${NC}"
-                read -r new_name
+                echo -en "${BOLD}${CYAN}New Name: ${NC}"; read -r new_name
                 if [[ -n "$new_name" ]]; then
                     run_hz instance rename "$SELECTED_INSTANCE" "$new_name"
                     SELECTED_INSTANCE="$new_name"
                 fi
-                read -rp "Press Enter to continue..."
-                ;;
+                read -rp "Press Enter to continue..." ;;
             2)
-                echo -en "${BOLD}${CYAN}Group Name (leave empty to clear): ${NC}"
-                read -r group_name
+                echo -en "${BOLD}${CYAN}Group Name (leave empty to clear): ${NC}"; read -r group_name
                 run_hz instance group "$SELECTED_INSTANCE" "$group_name"
-                read -rp "Press Enter to continue..."
-                ;;
+                read -rp "Press Enter to continue..." ;;
             3)
-                echo -en "${BOLD}${CYAN}Icon Path (leave empty to clear): ${NC}"
-                read -r icon_path
+                echo -en "${BOLD}${CYAN}Icon Path (leave empty to clear): ${NC}"; read -r icon_path
                 run_hz instance icon "$SELECTED_INSTANCE" "$icon_path"
-                read -rp "Press Enter to continue..."
-                ;;
+                read -rp "Press Enter to continue..." ;;
             4)
                 fetch_and_select_version "manage"
-                if [[ -n "$SELECTED_VERSION" ]]; then
-                    run_hz instance version "$SELECTED_INSTANCE" "$SELECTED_VERSION"
-                fi
-                read -rp "Press Enter to continue..."
-                ;;
+                [[ -n "$SELECTED_VERSION" ]] && run_hz instance version "$SELECTED_INSTANCE" "$SELECTED_VERSION"
+                read -rp "Press Enter to continue..." ;;
             5)
-                echo -en "${BOLD}${CYAN}Launch Command (e.g. --width 1920 --height 1080): ${NC}"
-                read -r launch_cmd
+                echo -en "${BOLD}${CYAN}Launch Command (e.g. --width 1920 --height 1080): ${NC}"; read -r launch_cmd
                 run_hz instance launch "$SELECTED_INSTANCE" $launch_cmd
-                read -rp "Press Enter to continue..."
-                ;;
+                read -rp "Press Enter to continue..." ;;
             6)
-                echo -en "${BOLD}${CYAN}Java Arguments (e.g. -Xmx4G -Xms2G): ${NC}"
-                read -r java_args
+                echo -en "${BOLD}${CYAN}Java Arguments (e.g. -Xmx4G -Xms2G): ${NC}"; read -r java_args
                 run_hz instance java "$SELECTED_INSTANCE" $java_args
-                read -rp "Press Enter to continue..."
-                ;;
+                read -rp "Press Enter to continue..." ;;
             7)
                 run_hz instance select "$SELECTED_INSTANCE"
-                read -rp "Press Enter to continue..."
-                ;;
+                read -rp "Press Enter to continue..." ;;
             8)
                 local config_file="$HOME/.local/share/horizon-launcher/instances.json"
                 if [[ -f "$config_file" ]]; then
                     clear_screen
-                    echo "Opening $config_file in editor..."
-                    sleep 1
+                    echo "Opening $config_file in editor..."; sleep 1
                     "${EDITOR:-nano}" "$config_file"
                 else
                     echo -e "${RED}instances.json not found at $config_file${NC}"
                     read -rp "Press Enter to return..."
                 fi
                 ;;
-            Exit|exit|0)
-                return
-                ;;
-            *)
-                echo -e "${RED}Invalid option.${NC}"
-                sleep 1
-                ;;
+            Exit|exit|0) return ;;
+            *) echo -e "${RED}Invalid option.${NC}"; sleep 1 ;;
         esac
     done
 }
@@ -916,13 +962,11 @@ page_instance_menu() {
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
         echo -e "${BOLD}Options (Type the command or shortcut):${NC}"
         echo -e "  ${GREEN}launch (l)${NC}       - Start the game"
-        
         if [[ "$IS_JAVA_INSTANCE" == "true" ]]; then
             echo -e "  ${DIM}prepare (p)      - (Not available for Java)${NC}"
         else
             echo -e "  ${CYAN}prepare (p)${NC}      - Prepare instance resources (using Vanilla 26.3)"
         fi
-        
         echo -e "  ${CYAN}edit (e)${NC}         - Edit instance settings"
         echo -e "  ${CYAN}duplicate (d)${NC}    - Duplicate this instance"
         echo -e "  ${CYAN}open (o)${NC}         - Open instance folder"
@@ -932,13 +976,11 @@ page_instance_menu() {
         echo -e "  ${YELLOW}Exit (e)${NC}         - Return to main menu"
         echo "──────────────────────────────────────────────────────────────────"
         echo -e "${BOLD}Tabs:${NC}"
-        
         if [[ "$IS_JAVA_INSTANCE" == "true" ]]; then
             echo -e "  ${DIM}1) Installed mods${NC}"
         else
             echo -e "  ${CYAN}1) Installed mods${NC}"
         fi
-        
         echo -e "  ${CYAN}2) Worlds${NC}"
         echo -e "  ${CYAN}3) Saved servers${NC}"
         echo -e "  ${CYAN}4) Resource packs${NC}"
@@ -946,7 +988,7 @@ page_instance_menu() {
         echo -e "  ${CYAN}6) Screenshots${NC}"
         echo -e "  ${CYAN}7) Log${NC}"
         echo "──────────────────────────────────────────────────────────────────"
-        
+
         echo -en "${BOLD}${CYAN}[$SELECTED_INSTANCE]> ${NC}"
         read -r cmd
         [[ -z "$cmd" ]] && continue
@@ -963,11 +1005,11 @@ page_instance_menu() {
                 if [[ "$IS_JAVA_INSTANCE" == "true" ]]; then echo "Not available for Java instances."; sleep 1; continue; fi
                 clear_screen
                 echo -e "${BOLD}Prepare Instance: $SELECTED_INSTANCE${NC}"
-                
+
                 local java_inst_id="vanilla-26-3"
                 local inst_output
                 inst_output=$(run_hz_silent instance list)
-                
+
                 if [[ "$inst_output" != *"($java_inst_id)"* ]]; then
                     echo -e "${YELLOW}Vanilla 26.3 (Java) instance not found. Creating it now...${NC}"
                     run_hz instance create "Vanilla 26.3" --minecraft "26.3"
@@ -975,9 +1017,8 @@ page_instance_menu() {
                 else
                     echo -e "${GREEN}Found existing Vanilla 26.3 (Java) instance.${NC}"
                 fi
-                
+
                 local java_path="$HOME/.local/share/horizon/instances/$java_inst_id"
-                
                 local inst_line=$(echo "$inst_output" | grep -F "($SELECTED_INSTANCE)")
                 local inst_version=$(echo "$inst_line" | awk '{for(i=1;i<=NF;i++) if ($i ~ /^(v[0-9]+\.|nightly-|native-)/) {print $i; break}}')
 
@@ -996,16 +1037,12 @@ page_instance_menu() {
                         run_hz prepare --download
                     fi
                 fi
-                
                 echo "──────────────────────────────────────────────────────────"
                 read -rp "Press Enter to return to the menu..."
                 ;;
-            edit|e)
-                page_edit_instance
-                ;;
+            edit|e) page_edit_instance ;;
             duplicate|d)
-                echo -en "${BOLD}${CYAN}Enter new name for duplicate: ${NC}"
-                read -r new_name
+                echo -en "${BOLD}${CYAN}Enter new name for duplicate: ${NC}"; read -r new_name
                 if [[ -n "$new_name" ]]; then
                     echo -e "${CYAN}Duplicating...${NC}"
                     run_hz instance create "$new_name" --copy "$SELECTED_INSTANCE"
@@ -1031,13 +1068,9 @@ page_instance_menu() {
                     echo -e "  ${CYAN}1)${NC} Modrinth Pack (.mrpack) — for sharing on Modrinth"
                     echo -e "  ${CYAN}2)${NC} Zip Archive (.zip)      — plain archive of the instance folder"
                     echo -e "  ${RED}Exit)${NC} Cancel"
-                    echo -en "${BOLD}${CYAN}format> ${NC}"
-                    read -r format_choice
+                    echo -en "${BOLD}${CYAN}format> ${NC}"; read -r format_choice
 
-                    local format=""
-                    local ext=""
-                    local filter_label=""
-                    local filter_pattern=""
+                    local format="" ext="" filter_label="" filter_pattern=""
                     case "$format_choice" in
                         1) format="mrpack"; ext=".mrpack"; filter_label="Modrinth Pack (*.mrpack)"; filter_pattern="*.mrpack" ;;
                         2) format="zip";    ext=".zip";    filter_label="Zip Archive (*.zip)";       filter_pattern="*.zip" ;;
@@ -1046,11 +1079,7 @@ page_instance_menu() {
                     esac
 
                     local start_dir="$HOME"
-                    if [[ -d "$HOME/Downloads" ]]; then
-                        start_dir="$HOME/Downloads"
-                    elif [[ -n "${XDG_DOWNLOAD_DIR:-}" && -d "$XDG_DOWNLOAD_DIR" ]]; then
-                        start_dir="$XDG_DOWNLOAD_DIR"
-                    fi
+                    [[ -d "$HOME/Downloads" ]] && start_dir="$HOME/Downloads"
                     local safe_name="${SELECTED_INSTANCE//[^A-Za-z0-9._-]/_}"
                     local default_out="${safe_name}${ext}"
 
@@ -1061,11 +1090,7 @@ page_instance_menu() {
                     if [[ -z "$out_file" ]]; then
                         echo -e "${YELLOW}Export cancelled.${NC}"
                         read -rp "Try a different format? [y/N]: " retry
-                        if [[ "$retry" =~ ^[Yy]$ ]]; then
-                            continue
-                        else
-                            break
-                        fi
+                        [[ "$retry" =~ ^[Yy]$ ]] && continue || break
                     fi
 
                     if [[ "$out_file" != *"$ext" ]]; then
@@ -1085,7 +1110,7 @@ page_instance_menu() {
             shortcut|s)
                 local desktop_file="$HOME/Desktop/$SELECTED_INSTANCE.desktop"
                 if [[ -d "$HOME/Desktop" ]]; then
-                    cat <<EOF > "$desktop_file"
+                    cat > "$desktop_file" <<EOF
 [Desktop Entry]
 Type=Application
 Name=$SELECTED_INSTANCE
@@ -1100,8 +1125,7 @@ EOF
                 read -rp "Press Enter to return..."
                 ;;
             delete|del|rm)
-                echo -en "${BOLD}${RED}Are you sure you want to delete $SELECTED_INSTANCE? [y/N]: ${NC}"
-                read -r confirm
+                echo -en "${BOLD}${RED}Are you sure you want to delete $SELECTED_INSTANCE? [y/N]: ${NC}"; read -r confirm
                 if [[ "$confirm" =~ ^[Yy]$ ]]; then
                     run_hz instance delete "$SELECTED_INSTANCE"
                     echo -e "${GREEN}Instance deleted.${NC}"
@@ -1109,27 +1133,24 @@ EOF
                     return 0
                 fi
                 ;;
-            Exit|exit|0)
-                return 0
-                ;;
+            Exit|exit|0) return 0 ;;
             1|mods)
                 if [[ "$IS_JAVA_INSTANCE" == "true" ]]; then echo "Not available for Java instances."; sleep 1; continue; fi
                 while true; do
                     clear_screen
                     echo -e "${BOLD}── Installed Mods (${SELECTED_INSTANCE}) ──${NC}"
-                    
+
                     local mods_output
                     mods_output=$(run_hz_silent mods list --instance "$SELECTED_INSTANCE")
-                    
+
                     local -a mod_lines=()
                     local -a mod_slugs=()
-                    
                     while IFS= read -r line; do
                         if [[ -n "$line" && ! "$line" =~ ^[[:space:]] && "$line" != "No mods"* && "$line" != "error"* ]]; then
                             mod_lines+=("$line")
                         fi
                     done <<< "$mods_output"
-                    
+
                     if [[ ${#mod_lines[@]} -eq 0 ]]; then
                         echo "  (No mods installed)"
                     else
@@ -1137,8 +1158,7 @@ EOF
                             local mod_line="${mod_lines[$i]}"
                             local slug=""
                             if [[ "$mod_line" == *"("*")"* ]]; then
-                                local tmp="${mod_line#*(}"
-                                slug="${tmp%%)*}"
+                                local tmp="${mod_line#*(}"; slug="${tmp%%)*}"
                             else
                                 slug=$(echo "$mod_line" | awk '{print $1}')
                             fi
@@ -1146,7 +1166,7 @@ EOF
                             echo -e "  ${BOLD}[$((i+1))]${NC} $mod_line"
                         done
                     fi
-                    
+
                     local -a local_files=()
                     if [[ -d "$SELECTED_PATH" ]]; then
                         while IFS= read -r file; do
@@ -1154,17 +1174,15 @@ EOF
                             local_files+=("$rel_path")
                         done < <(find "$SELECTED_PATH" -type f \( -name "*.hmod" -o -name "*.hnmod" -o -name "*.jar" -o -name "*.wasm" \) 2>/dev/null)
                     fi
-                    
+
                     if [[ ${#local_files[@]} -gt 0 ]]; then
                         echo -e "\n${YELLOW}Files in instance folder:${NC}"
                         for f in "${local_files[@]}"; do
-                            if [[ "$mods_output" != *"$f"* ]]; then
-                                echo -e "  ${GREEN}$f${NC}"
-                            fi
+                            [[ "$mods_output" != *"$f"* ]] && echo -e "  ${GREEN}$f${NC}"
                         done
                     fi
                     echo ""
-                    
+
                     echo "──────────────────────────────────────────────────────────────────"
                     echo -e "${BOLD}Commands:${NC}"
                     echo -e "  ${CYAN}check (c)${NC}     - Check for updates for all mods"
@@ -1174,7 +1192,7 @@ EOF
                     echo -e "  ${PURPLE}build${NC}         - Compile native mods against a specific version"
                     echo -e "  ${PURPLE}rebuild (r)${NC}   - Compile native mods against current version"
                     echo -e "  ${YELLOW}Exit${NC}          - Return to instance menu"
-                    
+
                     echo -en "${BOLD}${CYAN}mods> ${NC}"
                     read -r m_cmd
                     [[ -z "$m_cmd" ]] && continue
@@ -1184,81 +1202,55 @@ EOF
                         check|c)
                             echo -e "${YELLOW}Checking for updates...${NC}"
                             run_hz mods update --check --instance "$SELECTED_INSTANCE"
-                            read -rp "Press Enter to continue..."
-                            ;;
+                            read -rp "Press Enter to continue..." ;;
                         update\ all|ua)
                             echo -e "${YELLOW}Updating all mods...${NC}"
-                            echo -en "${BOLD}${CYAN}Proceed with update? [y/N]: ${NC}"
-                            read -r u_confirm
-                            if [[ "$u_confirm" =~ ^[Yy]$ ]]; then
-                                run_hz mods update --instance "$SELECTED_INSTANCE"
-                            fi
-                            read -rp "Press Enter to continue..."
-                            ;;
+                            echo -en "${BOLD}${CYAN}Proceed with update? [y/N]: ${NC}"; read -r u_confirm
+                            [[ "$u_confirm" =~ ^[Yy]$ ]] && run_hz mods update --instance "$SELECTED_INSTANCE"
+                            read -rp "Press Enter to continue..." ;;
                         update\ *)
-                            local target="${m_cmd#update }"
-                            local resolved=""
+                            local target="${m_cmd#update }"; local resolved=""
                             if [[ "$target" =~ ^[0-9]+$ ]]; then
                                 local idx=$((target - 1))
-                                if (( idx >= 0 && idx < ${#mod_slugs[@]} )); then
-                                    resolved="${mod_slugs[$idx]}"
-                                fi
-                            else
-                                resolved="$target"
-                            fi
+                                (( idx >= 0 && idx < ${#mod_slugs[@]} )) && resolved="${mod_slugs[$idx]}"
+                            else resolved="$target"; fi
                             if [[ -n "$resolved" ]]; then
                                 echo "Updating mod '$resolved'..."
                                 run_hz mods update "$resolved" --instance "$SELECTED_INSTANCE"
-                            else
-                                echo -e "${RED}Invalid mod ID.${NC}"
-                            fi
-                            read -rp "Press Enter to continue..."
-                            ;;
+                            else echo -e "${RED}Invalid mod ID.${NC}"; fi
+                            read -rp "Press Enter to continue..." ;;
                         remove\ *)
-                            local target="${m_cmd#remove }"
-                            local resolved=""
+                            local target="${m_cmd#remove }"; local resolved=""
                             if [[ "$target" =~ ^[0-9]+$ ]]; then
                                 local idx=$((target - 1))
-                                if (( idx >= 0 && idx < ${#mod_slugs[@]} )); then
-                                    resolved="${mod_slugs[$idx]}"
-                                fi
-                            else
-                                resolved="$target"
-                            fi
+                                (( idx >= 0 && idx < ${#mod_slugs[@]} )) && resolved="${mod_slugs[$idx]}"
+                            else resolved="$target"; fi
                             if [[ -n "$resolved" ]]; then
                                 echo "Removing mod '$resolved'..."
                                 run_hz mods remove "$resolved" --instance "$SELECTED_INSTANCE"
-                            else
-                                echo -e "${RED}Invalid mod ID.${NC}"
-                            fi
-                            read -rp "Press Enter to continue..."
-                            ;;
-                        build)
-                            clear_screen
-                            echo -e "${BOLD}Build Options for $SELECTED_INSTANCE:${NC}"
-                            echo -e "  ${CYAN}1)${NC} Build on current installed version"
-                            echo -e "  ${CYAN}2)${NC} Build on a specific installed version"
-                            echo -e "  ${RED}Exit)${NC} Cancel"
-                            echo -en "${BOLD}${CYAN}choice> ${NC}"
-                            read -r b_opt
-                            
-                            if [[ "$b_opt" == "Exit" || "$b_opt" == "exit" || "$b_opt" == "0" ]]; then continue; fi
-                            
+                            else echo -e "${RED}Invalid mod ID.${NC}"; fi
+                            read -rp "Press Enter to continue..." ;;
+                        build|rebuild|r)
                             local b_args=("native-build" "--instance" "$SELECTED_INSTANCE" "--trust-native-code")
-                            
-                            if [[ "$b_opt" == "2" ]]; then
-                                echo -e "\n${CYAN}Installed base versions:${NC}"
-                                run_hz_silent versions --installed --json | jq -r '.installed[]' | grep -v native- | nl -w2 -s') '
-                                echo -en "${BOLD}${CYAN}Enter base version tag: ${NC}"
-                                read -r base_tag
-                                b_args+=("--version" "$base_tag")
+                            if [[ "$m_cmd" == "build" ]]; then
+                                clear_screen
+                                echo -e "${BOLD}Build Options for $SELECTED_INSTANCE:${NC}"
+                                echo -e "  ${CYAN}1)${NC} Build on current installed version"
+                                echo -e "  ${CYAN}2)${NC} Build on a specific installed version"
+                                echo -e "  ${RED}Exit)${NC} Cancel"
+                                echo -en "${BOLD}${CYAN}choice> ${NC}"; read -r b_opt
+                                [[ "$b_opt" == "Exit" || "$b_opt" == "exit" || "$b_opt" == "0" ]] && continue
+                                if [[ "$b_opt" == "2" ]]; then
+                                    echo -e "\n${CYAN}Installed base versions:${NC}"
+                                    run_hz_silent versions --installed --json | jq -r '.installed[]' | grep -v native- | nl -w2 -s') ' 2>/dev/null
+                                    echo -en "${BOLD}${CYAN}Enter base version tag: ${NC}"; read -r base_tag
+                                    b_args+=("--version" "$base_tag")
+                                fi
                             fi
-                            
                             echo -e "${CYAN}Building native mods...${NC}"
                             local build_out
                             build_out=$(run_hz "${b_args[@]}")
                             echo "$build_out"
-                            
                             local new_native_tag=$(echo "$build_out" | grep -oP 'native-[a-zA-Z0-9-]+' | head -n 1)
                             if [[ -n "$new_native_tag" ]]; then
                                 echo -e "${CYAN}Setting instance '$SELECTED_INSTANCE' to use the new build '$new_native_tag'...${NC}"
@@ -1267,85 +1259,53 @@ EOF
                             else
                                 echo -e "${YELLOW}Build finished. (Launcher should have auto-selected the new version)${NC}"
                             fi
-                            read -rp "Press Enter to continue..."
-                            ;;
-                        rebuild|r)
-                            clear_screen
-                            echo -e "${CYAN}Rebuilding native mods for current version...${NC}"
-                            local b_args=("native-build" "--instance" "$SELECTED_INSTANCE" "--trust-native-code")
-                            
-                            echo -e "${CYAN}Building native mods...${NC}"
-                            local build_out
-                            build_out=$(run_hz "${b_args[@]}")
-                            echo "$build_out"
-                            
-                            local new_native_tag=$(echo "$build_out" | grep -oP 'native-[a-zA-Z0-9-]+' | head -n 1)
-                            if [[ -n "$new_native_tag" ]]; then
-                                echo -e "${CYAN}Setting instance '$SELECTED_INSTANCE' to use the new build '$new_native_tag'...${NC}"
-                                run_hz instance version "$SELECTED_INSTANCE" "$new_native_tag"
-                                echo -e "${GREEN}Successfully built and selected native version '$new_native_tag'.${NC}"
-                            else
-                                echo -e "${YELLOW}Build finished. (Launcher should have auto-selected the new version)${NC}"
-                            fi
-                            read -rp "Press Enter to continue..."
-                            ;;
-                        *)
-                            echo -e "${RED}Unknown command.${NC}"
-                            sleep 1
-                            ;;
+                            read -rp "Press Enter to continue..." ;;
+                        *) echo -e "${RED}Unknown command.${NC}"; sleep 1 ;;
                     esac
                 done
                 ;;
             2|worlds)
                 clear_screen; echo -e "${BOLD}── Worlds ──${NC}"; run_hz worlds list --instance "$SELECTED_INSTANCE"
-                echo ""; read -rp "Press Enter to return..."
-                ;;
+                echo ""; read -rp "Press Enter to return..." ;;
             3|servers)
                 clear_screen; echo -e "${BOLD}── Saved Servers ──${NC}"; run_hz multiplayer list --instance "$SELECTED_INSTANCE"
-                echo ""; read -rp "Press Enter to return..."
-                ;;
+                echo ""; read -rp "Press Enter to return..." ;;
             4|packs)
                 clear_screen; echo -e "${BOLD}── Resource Packs ──${NC}"; run_hz packs list --instance "$SELECTED_INSTANCE"
-                echo ""; read -rp "Press Enter to return..."
-                ;;
+                echo ""; read -rp "Press Enter to return..." ;;
             5|shaders)
                 clear_screen; echo -e "${BOLD}── Shaders ──${NC}"; run_hz packs list --instance "$SELECTED_INSTANCE"
-                echo ""; read -rp "Press Enter to return..."
-                ;;
+                echo ""; read -rp "Press Enter to return..." ;;
             6|screenshots)
                 clear_screen; echo -e "${BOLD}── Screenshots ──${NC}"; run_hz screenshots list --instance "$SELECTED_INSTANCE"
-                echo ""; read -rp "Press Enter to return..."
-                ;;
+                echo ""; read -rp "Press Enter to return..." ;;
             7|log)
                 clear_screen; echo -e "${BOLD}── Log ──${NC}"; run_hz logs "$SELECTED_INSTANCE" 2>/dev/null || run_hz logs
-                echo ""; read -rp "Press Enter to return..."
-                ;;
-            *)
-                echo "Unknown command."
-                sleep 1
-                ;;
+                echo ""; read -rp "Press Enter to return..." ;;
+            *) echo "Unknown command."; sleep 1 ;;
         esac
     done
 }
 
+# ─────────────────────────────────────────────────────────────
+# Instances page — has refresh/r now
+# ─────────────────────────────────────────────────────────────
 page_instances() {
     while true; do
         clear_screen
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
         echo -e "${BOLD}${PURPLE}  Horizon Launcher - Instances${NC}"
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
-        
+
         local instances_raw
         instances_raw=$(run_hz_silent instance list || run_hz_silent instance)
-        
+
         local -a display_lines=()
         local -a inst_ids=()
         local -a inst_paths=()
         local -a inst_java=()
-        
         while IFS= read -r line; do
             [[ -z "$line" ]] && continue
-            
             if [[ ! "$line" =~ ^[[:space:]]+/ ]]; then
                 display_lines+=("$line")
                 if [[ "$line" == *"[Java]"* ]] || [[ "$line" == *"Java Edition"* ]]; then
@@ -1369,21 +1329,24 @@ page_instances() {
                 echo -e "  ${BOLD}${CYAN}$((i+1)))${NC} $line"
             done
         fi
-        
+
         echo ""
         echo -e "Type '${CYAN}sel <number>${NC}' or '${CYAN}sel <instance_name>${NC}' to select an instance."
         echo -e "Type '${CYAN}create${NC}' to open the Create Instance wizard."
+        echo -e "Type '${CYAN}refresh (r)${NC}' to re-fetch."
         echo -e "Type ${YELLOW}Exit${NC} to log out and return to Login Screen."
         echo "──────────────────────────────────────────────────────────────────"
-        
+
         echo -en "${BOLD}${CYAN}instances> ${NC}"
         read -r cmd
         [[ -z "$cmd" ]] && continue
-        
+
         if [[ "$cmd" == "Exit" || "$cmd" == "exit" || "$cmd" == "0" ]]; then
             return 0
         elif [[ "$cmd" == "create" ]]; then
             page_create_instance
+        elif [[ "$cmd" == "refresh" || "$cmd" == "r" ]]; then
+            continue
         elif [[ "$cmd" =~ ^sel\ (.*) ]]; then
             select_instance "${BASH_REMATCH[1]}" "${inst_ids[@]}" "${inst_paths[@]}" "${inst_java[@]}"
         elif [[ "$cmd" =~ ^[0-9]+$ ]]; then
@@ -1400,20 +1363,16 @@ select_instance() {
     shift
     local total=$#
     local num_items=$((total / 3))
-    
     local -a ids=("${@:1:num_items}")
     local -a paths=("${@:num_items+1:num_items}")
     local -a javas=("${@:num_items*2+1:num_items}")
     local selected_idx=-1
-    
+
     if [[ "$target" =~ ^[0-9]+$ ]] && (( target >= 1 && target <= ${#ids[@]} )); then
         selected_idx=$((target-1))
     else
         for i in "${!ids[@]}"; do
-            if [[ "${ids[$i]}" == "$target" ]]; then
-                selected_idx=$i
-                break
-            fi
+            [[ "${ids[$i]}" == "$target" ]] && { selected_idx=$i; break; }
         done
     fi
 
@@ -1423,13 +1382,12 @@ select_instance() {
         IS_JAVA_INSTANCE="${javas[$selected_idx]}"
         page_instance_menu
     else
-        echo -e "${RED}Instance '$target' not found.${NC}"
-        sleep 2
+        echo -e "${RED}Instance '$target' not found.${NC}"; sleep 2
     fi
 }
 
 # ─────────────────────────────────────────────────────────────
-# Server List Menu
+# Servers page — has refresh/r now
 # ─────────────────────────────────────────────────────────────
 page_servers() {
     while true; do
@@ -1440,7 +1398,6 @@ page_servers() {
 
         local servers_json
         servers_json=$(run_hz_silent servers list --json 2>/dev/null)
-
         local -a srv_names=()
         local -a srv_running=()
         local parsed=false
@@ -1449,8 +1406,7 @@ page_servers() {
             while IFS= read -r line; do
                 local name=$(echo "$line" | jq -r '.name')
                 local running=$(echo "$line" | jq -r '.running')
-                srv_names+=("$name")
-                srv_running+=("$running")
+                srv_names+=("$name"); srv_running+=("$running")
             done < <(echo "$servers_json" | jq -c '.[]')
             parsed=true
         fi
@@ -1468,14 +1424,13 @@ page_servers() {
             local raw_out
             raw_out=$(run_hz_silent servers list || run_hz_silent servers)
             echo "$raw_out"
-            if [[ -z "$raw_out" ]]; then
-                echo "No servers found."
-            fi
+            [[ -z "$raw_out" ]] && echo "No servers found."
         fi
 
         echo ""
         echo -e "Type '${CYAN}sel <number>${NC}' or '${CYAN}sel <name>${NC}' to select a server."
         echo -e "Type '${CYAN}create${NC}' to open the Create Server wizard."
+        echo -e "Type '${CYAN}refresh (r)${NC}' to re-fetch."
         echo -e "Type ${YELLOW}Exit${NC} to return to Main Menu."
         echo "──────────────────────────────────────────────────────────────────"
 
@@ -1487,6 +1442,8 @@ page_servers() {
             return 0
         elif [[ "$cmd" == "create" ]]; then
             page_create_server
+        elif [[ "$cmd" == "refresh" || "$cmd" == "r" ]]; then
+            continue
         elif [[ "$cmd" =~ ^sel\ (.*) ]]; then
             local target="${BASH_REMATCH[1]}"
             local idx=-1
@@ -1494,45 +1451,42 @@ page_servers() {
                 idx=$((target-1))
             else
                 for i in "${!srv_names[@]}"; do
-                    if [[ "${srv_names[$i]}" == "$target" ]]; then idx=$i; break; fi
+                    [[ "${srv_names[$i]}" == "$target" ]] && { idx=$i; break; }
                 done
             fi
             if (( idx != -1 )); then
                 SELECTED_SERVER="${srv_names[$idx]}"
                 page_server_menu
             else
-                echo "Server not found."
-                sleep 2
+                echo "Server not found."; sleep 2
             fi
         elif [[ "$cmd" =~ ^[0-9]+$ ]] && (( cmd >= 1 && cmd <= ${#srv_names[@]} )); then
             local idx=$((cmd-1))
             SELECTED_SERVER="${srv_names[$idx]}"
             page_server_menu
         else
-            echo "Unknown command."
-            sleep 1
+            echo "Unknown command."; sleep 1
         fi
     done
 }
 
 # ─────────────────────────────────────────────────────────────
-# Server Detail Menu
+# Server detail menu
 # ─────────────────────────────────────────────────────────────
 page_server_menu() {
     while true; do
         clear_screen
-        
         local srv_json=$(run_hz_silent servers list --json 2>/dev/null)
         local is_running="false"
         if command -v jq >/dev/null 2>&1 && [[ -n "$srv_json" && "$srv_json" != *"error"* ]]; then
             local phase=$(echo "$srv_json" | jq -r ".[] | select(.name == \"$SELECTED_SERVER\") | .phase")
-            if [[ "$phase" == "running" ]]; then
-                is_running="true"
-            fi
+            [[ "$phase" == "running" ]] && is_running="true"
         fi
 
+        local status_tag
+        [[ "$is_running" == "true" ]] && status_tag="${GREEN}[Running]${NC}" || status_tag="${RED}[Stopped]${NC}"
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
-        echo -e "${BOLD}${PURPLE}  Server: ${WHITE}$SELECTED_SERVER${NC} $(if [[ "$is_running" == "true" ]]; then echo -e "${GREEN}[Running]${NC}"; else echo -e "${RED}[Stopped]${NC}"; fi)"
+        echo -e "${BOLD}${PURPLE}  Server: ${WHITE}$SELECTED_SERVER${NC} $status_tag"
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
         echo -e "${BOLD}Lifecycle:${NC}"
         echo -e "  ${CYAN}console${NC}       - Start in a new terminal (closing stops)"
@@ -1584,14 +1538,13 @@ page_server_menu() {
                 if [[ "$is_running" == "true" ]]; then
                     echo -e "${RED}Server is already running in the background!${NC}"
                     echo -e "Use 'cmd' to send commands, or 'logs -f' to view console output."
-                    read -rp "Press Enter to return..."
-                    continue
+                    read -rp "Press Enter to return..."; continue
                 fi
                 clear_screen
                 echo "Opening server in a new terminal window..."
-                
+
                 local srv_script="/tmp/horizon_srv_${SELECTED_SERVER//[^A-Za-z0-9._-]/_}.sh"
-                cat <<EOF > "$srv_script"
+                cat > "$srv_script" <<EOF
 #!/usr/bin/env bash
 cd "$HORIZON_DIR"
 echo "Starting $SELECTED_SERVER..."
@@ -1604,7 +1557,7 @@ EOF
 
                 local term=""
                 for t in "${TERMINAL:-}" kitty alacritty foot wezterm konsole gnome-terminal xfce4-terminal xterm; do
-                    if command -v "$t" >/dev/null 2>&1; then term="$t"; break; fi
+                    command -v "$t" >/dev/null 2>&1 && { term="$t"; break; }
                 done
 
                 if [[ -z "$term" ]]; then
@@ -1624,91 +1577,49 @@ EOF
                     esac
                     echo "Terminal launched."
                 fi
-                sleep 2
-                ;;
+                sleep 2 ;;
             start)
-                if [[ "$is_running" == "true" ]]; then
-                    echo -e "${YELLOW}Server is already running.${NC}"
-                    read -rp "Press Enter to return..."
-                    continue
-                fi
-                clear_screen
-                echo "Starting $SELECTED_SERVER in background..."
+                [[ "$is_running" == "true" ]] && { echo -e "${YELLOW}Server is already running.${NC}"; read -rp "Press Enter to return..."; continue; }
+                clear_screen; echo "Starting $SELECTED_SERVER in background..."
                 run_hz servers run "$SELECTED_SERVER" -- start
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             stop)
-                if [[ "$is_running" == "false" ]]; then
-                    echo -e "${YELLOW}Server is not running.${NC}"
-                    read -rp "Press Enter to return..."
-                    continue
-                fi
-                clear_screen
-                echo "Stopping $SELECTED_SERVER..."
+                [[ "$is_running" == "false" ]] && { echo -e "${YELLOW}Server is not running.${NC}"; read -rp "Press Enter to return..."; continue; }
+                clear_screen; echo "Stopping $SELECTED_SERVER..."
                 run_hz servers run "$SELECTED_SERVER" -- stop
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             restart)
-                clear_screen
-                echo "Restarting $SELECTED_SERVER..."
+                clear_screen; echo "Restarting $SELECTED_SERVER..."
                 run_hz servers run "$SELECTED_SERVER" -- restart
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             status)
-                clear_screen
-                echo -e "${BOLD}Status for $SELECTED_SERVER:${NC}"
+                clear_screen; echo -e "${BOLD}Status for $SELECTED_SERVER:${NC}"
                 run_hz servers run "$SELECTED_SERVER" -- status
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             cmd)
-                echo -en "${BOLD}${CYAN}Enter console command: ${NC}"
-                read -r srv_cmd
-                if [[ -n "$srv_cmd" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- cmd "$srv_cmd"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
+                echo -en "${BOLD}${CYAN}Enter console command: ${NC}"; read -r srv_cmd
+                [[ -n "$srv_cmd" ]] && run_hz servers run "$SELECTED_SERVER" -- cmd "$srv_cmd"
+                read -rp "Press Enter to return..." ;;
             logs)
-                clear_screen
-                echo -e "${BOLD}Logs for $SELECTED_SERVER:${NC}"
+                clear_screen; echo -e "${BOLD}Logs for $SELECTED_SERVER:${NC}"
                 run_hz servers run "$SELECTED_SERVER" -- logs
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             "logs -f")
-                clear_screen
-                echo -e "${BOLD}Following logs for $SELECTED_SERVER (Press Ctrl+C to stop):${NC}"
+                clear_screen; echo -e "${BOLD}Following logs for $SELECTED_SERVER (Ctrl+C to stop):${NC}"
                 run_hz servers run "$SELECTED_SERVER" -- logs -f
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             players)
-                clear_screen
-                echo -e "${BOLD}Players online:${NC}"
+                clear_screen; echo -e "${BOLD}Players online:${NC}"
                 run_hz servers run "$SELECTED_SERVER" -- players
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             op)
-                echo -en "${BOLD}${CYAN}Player name to OP: ${NC}"
-                read -r p_name
-                if [[ -n "$p_name" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- op "$p_name"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
+                echo -en "${BOLD}${CYAN}Player name to OP: ${NC}"; read -r p_name
+                [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- op "$p_name"
+                read -rp "Press Enter to return..." ;;
             deop)
-                echo -en "${BOLD}${CYAN}Player name to DEOP: ${NC}"
-                read -r p_name
-                if [[ -n "$p_name" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- deop "$p_name"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
+                echo -en "${BOLD}${CYAN}Player name to DEOP: ${NC}"; read -r p_name
+                [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- deop "$p_name"
+                read -rp "Press Enter to return..." ;;
             whitelist)
                 clear_screen
                 echo -e "${BOLD}Whitelist Management for $SELECTED_SERVER:${NC}"
@@ -1718,175 +1629,92 @@ EOF
                 echo -e "  ${CYAN}add${NC} NAME  - Add player to whitelist"
                 echo -e "  ${CYAN}remove${NC} NAME - Remove player from whitelist"
                 echo -e "  ${RED}Exit${NC}      - Cancel"
-                echo -en "${BOLD}${CYAN}whitelist> ${NC}"
-                read -r wl_cmd
-                
+                echo -en "${BOLD}${CYAN}whitelist> ${NC}"; read -r wl_cmd
                 case "$wl_cmd" in
                     on) run_hz servers run "$SELECTED_SERVER" -- whitelist on ;;
                     off) run_hz servers run "$SELECTED_SERVER" -- whitelist off ;;
                     list) run_hz servers run "$SELECTED_SERVER" -- whitelist list ;;
-                    add)
-                        echo -en "${BOLD}${CYAN}Player name: ${NC}"
-                        read -r p_name
-                        [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- whitelist add "$p_name"
-                        ;;
-                    remove)
-                        echo -en "${BOLD}${CYAN}Player name: ${NC}"
-                        read -r p_name
-                        [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- whitelist remove "$p_name"
-                        ;;
+                    add) echo -en "${BOLD}${CYAN}Player name: ${NC}"; read -r p_name
+                         [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- whitelist add "$p_name" ;;
+                    remove) echo -en "${BOLD}${CYAN}Player name: ${NC}"; read -r p_name
+                            [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- whitelist remove "$p_name" ;;
                 esac
-                read -rp "Press Enter to return..."
-                ;;
-            kick)
-                echo -en "${BOLD}${CYAN}Player to kick: ${NC}"
-                read -r p_name
-                if [[ -n "$p_name" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- kick "$p_name"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
-            ban)
-                echo -en "${BOLD}${CYAN}Player to ban: ${NC}"
-                read -r p_name
-                if [[ -n "$p_name" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- ban "$p_name"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
-            pardon)
-                echo -en "${BOLD}${CYAN}Player to pardon: ${NC}"
-                read -r p_name
-                if [[ -n "$p_name" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- pardon "$p_name"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
-            ban-ip)
-                echo -en "${BOLD}${CYAN}IP to ban: ${NC}"
-                read -r ip_addr
-                if [[ -n "$ip_addr" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- ban-ip "$ip_addr"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
-            pardon-ip)
-                echo -en "${BOLD}${CYAN}IP to pardon: ${NC}"
-                read -r ip_addr
-                if [[ -n "$ip_addr" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- pardon-ip "$ip_addr"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
+                read -rp "Press Enter to return..." ;;
+            kick) echo -en "${BOLD}${CYAN}Player to kick: ${NC}"; read -r p_name
+                  [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- kick "$p_name"
+                  read -rp "Press Enter to return..." ;;
+            ban) echo -en "${BOLD}${CYAN}Player to ban: ${NC}"; read -r p_name
+                 [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- ban "$p_name"
+                 read -rp "Press Enter to return..." ;;
+            pardon) echo -en "${BOLD}${CYAN}Player to pardon: ${NC}"; read -r p_name
+                    [[ -n "$p_name" ]] && run_hz servers run "$SELECTED_SERVER" -- pardon "$p_name"
+                    read -rp "Press Enter to return..." ;;
+            ban-ip) echo -en "${BOLD}${CYAN}IP to ban: ${NC}"; read -r ip_addr
+                    [[ -n "$ip_addr" ]] && run_hz servers run "$SELECTED_SERVER" -- ban-ip "$ip_addr"
+                    read -rp "Press Enter to return..." ;;
+            pardon-ip) echo -en "${BOLD}${CYAN}IP to pardon: ${NC}"; read -r ip_addr
+                       [[ -n "$ip_addr" ]] && run_hz servers run "$SELECTED_SERVER" -- pardon-ip "$ip_addr"
+                       read -rp "Press Enter to return..." ;;
             backup)
-                clear_screen
-                echo "Creating backup for $SELECTED_SERVER..."
+                clear_screen; echo "Creating backup for $SELECTED_SERVER..."
                 run_hz servers run "$SELECTED_SERVER" -- backup
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             backups)
-                clear_screen
-                echo -e "${BOLD}Backups for $SELECTED_SERVER:${NC}"
+                clear_screen; echo -e "${BOLD}Backups for $SELECTED_SERVER:${NC}"
                 run_hz servers run "$SELECTED_SERVER" -- backups
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             restore)
-                echo -en "${BOLD}${CYAN}Backup name to restore: ${NC}"
-                read -r b_name
-                if [[ -n "$b_name" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- restore "$b_name"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
+                echo -en "${BOLD}${CYAN}Backup name to restore: ${NC}"; read -r b_name
+                [[ -n "$b_name" ]] && run_hz servers run "$SELECTED_SERVER" -- restore "$b_name"
+                read -rp "Press Enter to return..." ;;
             config)
-                clear_screen
-                echo -e "${BOLD}Config for $SELECTED_SERVER:${NC}"
+                clear_screen; echo -e "${BOLD}Config for $SELECTED_SERVER:${NC}"
                 run_hz servers run "$SELECTED_SERVER" -- config
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             "config set")
-                echo -en "${BOLD}${CYAN}Enter KEY=VALUE: ${NC}"
-                read -r kv
-                if [[ -n "$kv" ]]; then
-                    run_hz servers run "$SELECTED_SERVER" -- config set "$kv"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
+                echo -en "${BOLD}${CYAN}Enter KEY=VALUE: ${NC}"; read -r kv
+                [[ -n "$kv" ]] && run_hz servers run "$SELECTED_SERVER" -- config set "$kv"
+                read -rp "Press Enter to return..." ;;
             panel)
-                clear_screen
-                echo "Generating panel link for $SELECTED_SERVER..."
+                clear_screen; echo "Generating panel link for $SELECTED_SERVER..."
                 run_hz servers run "$SELECTED_SERVER" -- panel
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             update)
-                clear_screen
-                echo "Updating $SELECTED_SERVER..."
+                clear_screen; echo "Updating $SELECTED_SERVER..."
                 run_hz servers run "$SELECTED_SERVER" -- update
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             rollback)
-                clear_screen
-                echo "Rolling back $SELECTED_SERVER..."
+                clear_screen; echo "Rolling back $SELECTED_SERVER..."
                 run_hz servers run "$SELECTED_SERVER" -- rollback
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             init)
-                clear_screen
-                echo "Initializing server files for $SELECTED_SERVER..."
+                clear_screen; echo "Initializing server files for $SELECTED_SERVER..."
                 run_hz servers run "$SELECTED_SERVER" -- init
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             "service install")
-                clear_screen
-                echo "Installing service for $SELECTED_SERVER..."
+                clear_screen; echo "Installing service for $SELECTED_SERVER..."
                 run_hz servers run "$SELECTED_SERVER" -- service install
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             setup|set-up)
-                clear_screen
-                echo "Setting up server files..."
+                clear_screen; echo "Setting up server files..."
                 run_hz servers set-up
-                echo "──────────────────────────────────────────────────────────"
-                read -rp "Press Enter to return..."
-                ;;
+                echo "──────────────────────────────────────────────────────────"; read -rp "Press Enter to return..." ;;
             delete)
-                echo -en "${BOLD}${RED}Are you sure you want to delete $SELECTED_SERVER and its files? [y/N]: ${NC}"
-                read -r confirm
+                echo -en "${BOLD}${RED}Are you sure you want to delete $SELECTED_SERVER and its files? [y/N]: ${NC}"; read -r confirm
                 if [[ "$confirm" =~ ^[Yy]$ ]]; then
                     local srv_dir=$(run_hz_silent servers list --json | jq -r ".[] | select(.name == \"$SELECTED_SERVER\") | .dir")
                     run_hz servers forget "$SELECTED_SERVER"
-                    if [[ -n "$srv_dir" && "$srv_dir" != "null" ]]; then
-                        rm -rf "$srv_dir"
-                    fi
+                    [[ -n "$srv_dir" && "$srv_dir" != "null" ]] && rm -rf "$srv_dir"
                     echo -e "${GREEN}Server deleted.${NC}"
-                    read -rp "Press Enter to return..."
-                    return 0
+                    read -rp "Press Enter to return..."; return 0
                 fi
-                read -rp "Press Enter to return..."
-                ;;
+                read -rp "Press Enter to return..." ;;
             forget)
-                echo -en "${BOLD}${RED}Are you sure you want to forget $SELECTED_SERVER? [y/N]: ${NC}"
-                read -r confirm
-                if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                    run_hz servers forget "$SELECTED_SERVER"
-                fi
-                read -rp "Press Enter to return..."
-                ;;
-            Exit|exit|0)
-                return 0
-                ;;
-            *)
-                echo "Unknown command."
-                sleep 1
-                ;;
+                echo -en "${BOLD}${RED}Are you sure you want to forget $SELECTED_SERVER? [y/N]: ${NC}"; read -r confirm
+                [[ "$confirm" =~ ^[Yy]$ ]] && run_hz servers forget "$SELECTED_SERVER"
+                read -rp "Press Enter to return..." ;;
+            Exit|exit|0) return 0 ;;
+            *) echo "Unknown command."; sleep 1 ;;
         esac
     done
 }
@@ -1900,36 +1728,21 @@ page_create_server() {
     echo -e "${BOLD}${PURPLE}  Create a new Server${NC}"
     echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
 
-    echo -en "${BOLD}${CYAN}Server Name: ${NC}"
-    read -r srv_name
-    if [[ -z "$srv_name" ]]; then
-        echo "Name cannot be empty."
-        sleep 1
-        return
-    fi
+    echo -en "${BOLD}${CYAN}Server Name: ${NC}"; read -r srv_name
+    if [[ -z "$srv_name" ]]; then echo "Name cannot be empty."; sleep 1; return; fi
 
     local args=("servers" "create" "--name" "$srv_name")
 
-    echo -en "${BOLD}${CYAN}Seed (optional): ${NC}"
-    read -r seed
+    echo -en "${BOLD}${CYAN}Seed (optional): ${NC}"; read -r seed
     [[ -n "$seed" ]] && args+=("--seed" "$seed")
 
-    echo -en "${BOLD}${CYAN}Mode (survival/creative/adventure/spectator) (optional): ${NC}"
-    read -r mode
-    if [[ -n "$mode" ]]; then
-        mode=$(echo "$mode" | tr '[:upper:]' '[:lower:]')
-        args+=("--mode" "$mode")
-    fi
+    echo -en "${BOLD}${CYAN}Mode (survival/creative/adventure/spectator) (optional): ${NC}"; read -r mode
+    [[ -n "$mode" ]] && args+=("--mode" "$(echo "$mode" | tr '[:upper:]' '[:lower:]')")
 
-    echo -en "${BOLD}${CYAN}Difficulty (peaceful/easy/normal/hard) (optional): ${NC}"
-    read -r difficulty
-    if [[ -n "$difficulty" ]]; then
-        difficulty=$(echo "$difficulty" | tr '[:upper:]' '[:lower:]')
-        args+=("--difficulty" "$difficulty")
-    fi
+    echo -en "${BOLD}${CYAN}Difficulty (peaceful/easy/normal/hard) (optional): ${NC}"; read -r difficulty
+    [[ -n "$difficulty" ]] && args+=("--difficulty" "$(echo "$difficulty" | tr '[:upper:]' '[:lower:]')")
 
-    echo -en "${BOLD}${CYAN}Max Players (optional): ${NC}"
-    read -r max_players
+    echo -en "${BOLD}${CYAN}Max Players (optional): ${NC}"; read -r max_players
     if [[ -n "$max_players" ]]; then
         if [[ "$max_players" =~ ^[0-9]+$ ]] && (( max_players <= 4294967295 )); then
             args+=("--max-players" "$max_players")
@@ -1939,17 +1752,11 @@ page_create_server() {
         fi
     fi
 
-    echo -en "${BOLD}${CYAN}Accept EULA? [y/N]: ${NC}"
-    read -r accept_eula
-    if [[ "$accept_eula" =~ ^[Yy]$ ]]; then
-        args+=("--accept-eula")
-    fi
+    echo -en "${BOLD}${CYAN}Accept EULA? [y/N]: ${NC}"; read -r accept_eula
+    [[ "$accept_eula" =~ ^[Yy]$ ]] && args+=("--accept-eula")
 
-    echo -en "${BOLD}${CYAN}Offline Mode? [y/N]: ${NC}"
-    read -r offline
-    if [[ "$offline" =~ ^[Yy]$ ]]; then
-        args+=("--offline")
-    fi
+    echo -en "${BOLD}${CYAN}Offline Mode? [y/N]: ${NC}"; read -r offline
+    [[ "$offline" =~ ^[Yy]$ ]] && args+=("--offline")
 
     clear_screen
     echo "Creating server '$srv_name'..."
@@ -1964,9 +1771,7 @@ page_create_server() {
 _parse_and_append() {
     local raw="$1"
     local source="$2"
-
     [[ -z "$raw" ]] && return 0
-
     if [[ "$raw" =~ ^(Error|error)(:|\ ) ]] \
         || [[ "$raw" == *"connection refused"* ]] \
         || [[ "$raw" == *"Failed to connect"* ]] \
@@ -1998,11 +1803,7 @@ _parse_and_append() {
                 _pending_slug="$line"
             fi
         else
-            if [[ -n "$_tmp_meta" ]]; then
-                _tmp_meta+=$'\n'"$line"
-            else
-                _tmp_meta="$line"
-            fi
+            if [[ -n "$_tmp_meta" ]]; then _tmp_meta+=$'\n'"$line"; else _tmp_meta="$line"; fi
         fi
     done <<< "$raw"
 
@@ -2039,30 +1840,23 @@ page_mod_browser() {
         echo -e "  Tag:      ${CYAN}${tag_filter:-None}${NC}"
         echo -e "  Search:   ${CYAN}${search_query:-None}${NC}"
         echo -e "  Sort:     ${CYAN}${sort_filter}${NC}"
-        if [[ -n "$everything_flag" ]]; then
-            echo -e "  Show All: ${CYAN}Yes${NC}"
-        else
-            echo -e "  Show All: ${CYAN}No${NC}"
-        fi
+        [[ -n "$everything_flag" ]] && echo -e "  Show All: ${CYAN}Yes${NC}" || echo -e "  Show All: ${CYAN}No${NC}"
         echo "──────────────────────────────────────────────────────────────────"
         echo -e "${BOLD}Commands:${NC}"
         echo "  [Enter]          - Refresh / Load registry"
-        echo -e "  search <term>    - Search for mods by name/keyword ${YELLOW}(Max 20 results, use specific words to narrow down)${NC}"
-        echo "  kind <type>      - Filter by mods, modpack, resourcepack, shaderpack"
-        echo "  cat <category>   - Filter by category (e.g., Adventure, Tech)"
+        echo -e "  search <term>    - Search by name/keyword ${YELLOW}(Max 20, use specific words)${NC}"
+        echo "  kind <type>      - mods, modpack, resourcepack, shaderpack"
+        echo "  cat <category>   - Filter by category"
         echo "  tag <tag>        - Filter by tag (e.g., #port, #horizon)"
-        echo "  sort <method>    - Sort by Best match, Downloads, Newest, Updated"
+        echo "  sort <method>    - Best match, Downloads, Newest, Updated"
         echo "  all              - Toggle show all versions (--everything)"
-        echo "  install <id>     - Install a mod to an instance (ID, number, or slug)"
+        echo "  install <id>     - Install a mod (ID, number, or slug)"
         echo "  clear            - Clear all filters"
         echo -e "  ${YELLOW}Exit${NC}             - Return to Main Menu"
         echo "──────────────────────────────────────────────────────────────────"
 
         if (( need_fetch )); then
-            res_headers=()
-            res_slugs=()
-            res_meta=()
-            res_sources=()
+            res_headers=(); res_slugs=(); res_meta=(); res_sources=()
             need_fetch=0
 
             local cli_kind="$kind_filter"
@@ -2098,7 +1892,6 @@ page_mod_browser() {
                 mr_args+=("--source" "modrinth")
                 local raw_mr
                 raw_mr=$(run_hz_silent "${mr_args[@]}")
-
                 local before_mr=${#res_headers[@]}
                 _parse_and_append "$raw_mr" "modrinth"
                 mr_count=$(( ${#res_headers[@]} - before_mr ))
@@ -2106,11 +1899,8 @@ page_mod_browser() {
         fi
 
         local total=${#res_headers[@]}
-        
         echo -e "${BOLD}=== Results ===${NC}"
-        if [[ "$kind_filter" == "resourcepack" ]]; then
-            echo -e "${DIM}  Horizon: ${hz_count}  |  Modrinth: ${mr_count}${NC}"
-        fi
+        [[ "$kind_filter" == "resourcepack" ]] && echo -e "${DIM}  Horizon: ${hz_count}  |  Modrinth: ${mr_count}${NC}"
 
         if (( total == 0 )); then
             echo "No mods found."
@@ -2124,13 +1914,9 @@ page_mod_browser() {
                     modrinth) src_tag="${DIM}[MR ]${NC} " ;;
                 esac
                 output_str+="${BOLD}${YELLOW}[$num]${NC} ${src_tag}${res_headers[$i]}\n"
-                if [[ -n "${res_meta[$i]}" ]]; then
-                    output_str+="${res_meta[$i]}\n"
-                fi
+                [[ -n "${res_meta[$i]}" ]] && output_str+="${res_meta[$i]}\n"
             done
-            
             output_str+="\n${BOLD}${CYAN}── [Press Q to End] ──${NC}\n"
-
             if command -v less >/dev/null 2>&1; then
                 echo -e "$output_str" | less -R -F -X
             else
@@ -2144,36 +1930,25 @@ page_mod_browser() {
 
         echo -en "${BOLD}${CYAN}mod-browser> ${NC}"
         read -r cmd
-        if [[ -z "$cmd" ]]; then
-            need_fetch=1
-            continue
-        fi
+        if [[ -z "$cmd" ]]; then need_fetch=1; continue; fi
 
         case "$cmd" in
-            search\ *)
-                search_query="${cmd#search }"
-                need_fetch=1
-                ;;
+            search\ *) search_query="${cmd#search }"; need_fetch=1 ;;
             kind\ *)
                 local k="${cmd#kind }"
                 if [[ "$k" == "mods" || "$k" == "modpack" || "$k" == "resourcepack" || "$k" == "shaderpack" ]]; then
-                    kind_filter="$k"
-                    need_fetch=1
-                else
-                    echo "Invalid kind. Use: mods, modpack, resourcepack, shaderpack"
-                    sleep 2
-                fi
+                    kind_filter="$k"; need_fetch=1
+                else echo "Invalid kind. Use: mods, modpack, resourcepack, shaderpack"; sleep 2; fi
                 ;;
-            cat\ *)  category_filter="${cmd#cat }"; need_fetch=1 ;;
-            tag\ *)  tag_filter="${cmd#tag }"; need_fetch=1 ;;
+            cat\ *) category_filter="${cmd#cat }"; need_fetch=1 ;;
+            tag\ *) tag_filter="${cmd#tag }"; need_fetch=1 ;;
             sort\ *) sort_filter="${cmd#sort }" ;;
-            all)     if [[ -n "$everything_flag" ]]; then everything_flag=""; else everything_flag="--everything"; fi; need_fetch=1 ;;
-            clear)   kind_filter="mods"; category_filter=""; tag_filter=""; everything_flag=""; sort_filter="Best match"; search_query=""; need_fetch=1 ;;
+            all) [[ -n "$everything_flag" ]] && everything_flag="" || everything_flag="--everything"; need_fetch=1 ;;
+            clear) kind_filter="mods"; category_filter=""; tag_filter=""; everything_flag=""; sort_filter="Best match"; search_query=""; need_fetch=1 ;;
             install\ *)
                 local mod_input="${cmd#install }"
                 if [[ -z "$mod_input" ]]; then
-                    echo -en "${BOLD}${CYAN}Enter mod ID, number, or slug to install: ${NC}"
-                    read -r mod_input
+                    echo -en "${BOLD}${CYAN}Enter mod ID, number, or slug to install: ${NC}"; read -r mod_input
                     [[ -z "$mod_input" ]] && continue
                 fi
 
@@ -2187,9 +1962,7 @@ page_mod_browser() {
                         target_source="${res_sources[$idx]}"
                         echo -e "Selected: ${res_headers[$idx]} (${target_slug}) from ${target_source}"
                     else
-                        echo -e "${RED}Invalid number '$mod_input'. Not in current list.${NC}"
-                        sleep 2
-                        continue
+                        echo -e "${RED}Invalid number '$mod_input'. Not in current list.${NC}"; sleep 2; continue
                     fi
                 fi
 
@@ -2199,7 +1972,6 @@ page_mod_browser() {
 
                 local -a valid_insts=()
                 local -a inst_names=()
-
                 local current_line=""
                 while IFS= read -r line; do
                     [[ -z "$line" ]] && continue
@@ -2217,25 +1989,20 @@ page_mod_browser() {
 
                 if [[ ${#valid_insts[@]} -eq 0 ]]; then
                     echo -e "${RED}No compatible Horizon instances found.${NC}"
-                    read -rp "Press Enter to continue..."
-                    continue
+                    read -rp "Press Enter to continue..."; continue
                 fi
 
                 clear_screen
                 echo -e "${BOLD}Select an instance to install '$target_slug' into:${NC}"
-                for i in "${!inst_names[@]}"; do
-                    echo "  $((i+1))) ${inst_names[$i]}"
-                done
+                for i in "${!inst_names[@]}"; do echo "  $((i+1))) ${inst_names[$i]}"; done
                 echo -e "  ${RED}Exit)${NC} Cancel"
-
-                echo -en "${BOLD}${CYAN}select instance> ${NC}"
-                read -r sel_idx
+                echo -en "${BOLD}${CYAN}select instance> ${NC}"; read -r sel_idx
 
                 if [[ "$sel_idx" =~ ^[0-9]+$ ]] && (( sel_idx >= 1 && sel_idx <= ${#valid_insts[@]} )); then
                     local target_inst="${valid_insts[$((sel_idx-1))]}"
                     echo -e "${CYAN}Installing $target_slug (from $target_source) into $target_inst...${NC}"
                     run_hz mods install --source "$target_source" --instance "$target_inst" "$target_slug"
-                    
+
                     if [[ "$target_source" == "horizon" ]]; then
                         echo ""
                         echo -e "${YELLOW}Would you like to build native mods for this instance? [y/N]${NC}"
@@ -2247,26 +2014,22 @@ page_mod_browser() {
                             echo -e "  ${CYAN}2)${NC} Build on a specific installed version"
                             echo -e "  ${CYAN}3)${NC} Update to newest installed version and build"
                             echo -e "  ${RED}Exit)${NC} Cancel"
-                            echo -en "${BOLD}${CYAN}choice> ${NC}"
-                            read -r b_opt
-                            
+                            echo -en "${BOLD}${CYAN}choice> ${NC}"; read -r b_opt
+
                             local b_args=("native-build" "--instance" "$target_inst" "--trust-native-code")
-                            
                             if [[ "$b_opt" == "2" ]]; then
                                 echo -e "\n${CYAN}Installed base versions:${NC}"
-                                run_hz_silent versions --installed --json | jq -r '.installed[]' | grep -v native- | nl -w2 -s') '
-                                echo -en "${BOLD}${CYAN}Enter base version tag: ${NC}"
-                                read -r base_tag
+                                run_hz_silent versions --installed --json | jq -r '.installed[]' | grep -v native- | nl -w2 -s') ' 2>/dev/null
+                                echo -en "${BOLD}${CYAN}Enter base version tag: ${NC}"; read -r base_tag
                                 b_args+=("--version" "$base_tag")
                             elif [[ "$b_opt" == "3" ]]; then
                                 b_args+=("--update")
                             fi
-                            
+
                             echo -e "${CYAN}Building native mods...${NC}"
                             local build_out
                             build_out=$(run_hz_silent "${b_args[@]}")
                             echo "$build_out"
-                            
                             local new_native_tag=$(echo "$build_out" | grep -oP 'native-[a-zA-Z0-9-]+' | head -n 1)
                             if [[ -n "$new_native_tag" ]]; then
                                 echo -e "${CYAN}Setting instance '$target_inst' to use the new build '$new_native_tag'...${NC}"
@@ -2277,12 +2040,10 @@ page_mod_browser() {
                             fi
                         fi
                     fi
-                    
                     echo "──────────────────────────────────────────────────────────"
                     read -rp "Press Enter to continue..."
                 else
-                    echo "Cancelled."
-                    sleep 1
+                    echo "Cancelled."; sleep 1
                 fi
                 ;;
             Exit|exit|0) return 0 ;;
@@ -2291,11 +2052,20 @@ page_mod_browser() {
     done
 }
 
+# ─────────────────────────────────────────────────────────────
+# Main menu — has `where` and launcher version
+# ─────────────────────────────────────────────────────────────
 page_main_menu() {
     while true; do
         clear_screen
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
-        echo -e "${BOLD}${PURPLE}  Horizon Launcher Cli (${CLI_VERSION}) -- Main Menu${NC}"
+        if [[ -n "$CLI_VERSION" ]]; then
+            echo -e "${BOLD}${PURPLE}  Horizon Launcher Cli (${CLI_VERSION}) -- Main Menu${NC}"
+        else
+            echo -e "${BOLD}${PURPLE}  Horizon Launcher Cli -- Main Menu${NC}"
+        fi
+        [[ -n "$LAUNCHER_VERSION" ]] && echo -e "${DIM}  Launcher: $LAUNCHER_VERSION${NC}"
+        write_launcher_context "true"
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
         echo -e "${BOLD}Tabs:${NC}"
         echo -e "  ${CYAN}1) Instances${NC}"
@@ -2303,13 +2073,14 @@ page_main_menu() {
         echo -e "  ${CYAN}3) Servers${NC}"
         echo -e "  ${CYAN}4) Skins${NC}"
         echo -e "  ${CYAN}5) Versions${NC}"
+        echo -e "  ${CYAN}where${NC} - Show launcher context (exe/cwd/log)"
         echo -e "  ${YELLOW}Exit${NC} - Log out"
         echo "──────────────────────────────────────────────────────────────────"
-        
+
         echo -en "${BOLD}${CYAN}tab> ${NC}"
         read -r tab
         [[ -z "$tab" ]] && continue
-        
+
         case "$tab" in
             1|instances|Instances) page_instances ;;
             2|mods|Mods) page_mod_browser ;;
@@ -2317,33 +2088,27 @@ page_main_menu() {
             4|skins|Skins)
                 clear_screen; echo -e "${BOLD}${CYAN}── Skins ──${NC}"
                 echo -e "${YELLOW}Skins are not yet supported via the CLI. Please use the GUI.${NC}"
-                read -rp "Press Enter to return..."
-                ;;
-            5|versions|Versions)
-                page_versions
-                ;;
-            Exit|exit|0) 
-                return 0 
-                ;;
+                read -rp "Press Enter to return..." ;;
+            5|versions|Versions) page_versions ;;
+            where|ctx|context)
+                clear_screen
+                write_launcher_context
+                echo ""
+                read -rp "Press Enter to return..." ;;
+            Exit|exit|0) return 0 ;;
             *) echo "Invalid tab."; sleep 1 ;;
         esac
     done
 }
 
 # ─────────────────────────────────────────────────────────────
-# Account detection (JSON-based)
+# Account detection
 # ─────────────────────────────────────────────────────────────
-
-# Returns a JSON array of account objects on stdout. Empty array => not signed in.
 account_list_json() {
     local raw
     raw=$(run_hz_silent account list --json 2>/dev/null)
-    if [[ -z "$raw" ]]; then
-        printf '[]\n'
-        return
-    fi
+    if [[ -z "$raw" ]]; then printf '[]\n'; return; fi
 
-    # Strip anything before the first { or [ (launcher may have printed log noise)
     local stripped="$raw"
     while [[ -n "$stripped" && "${stripped:0:1}" != "{" && "${stripped:0:1}" != "[" ]]; do
         stripped="${stripped:1}"
@@ -2356,29 +2121,20 @@ account_list_json() {
             elif .accounts         then .accounts
             else [.] end
         ' 2>/dev/null)
-        if [[ -n "$parsed" ]]; then
-            printf '%s\n' "$parsed"
-            return
-        fi
+        if [[ -n "$parsed" ]]; then printf '%s\n' "$parsed"; return; fi
     fi
 
-    # Fallback: plain-text account list for older launcher builds
     local plain
     plain=$(run_hz_silent account list 2>/dev/null)
-    if [[ -z "$plain" ]]; then
-        printf '[]\n'
-        return
-    fi
+    if [[ -z "$plain" ]]; then printf '[]\n'; return; fi
     if [[ "$plain" =~ [Nn]ot\ signed\ in ]] || [[ "$plain" =~ [Nn]o\ accounts ]]; then
-        printf '[]\n'
-        return
+        printf '[]\n'; return
     fi
 
     local name=""
     while IFS= read -r line; do
         if [[ "$line" =~ Signed\ in\ as\ (.+)$ ]]; then
             name="${BASH_REMATCH[1]}"
-            # Trim trailing whitespace/CR
             name="${name%"${name##*[![:space:]]}"}"
             break
         fi
@@ -2405,7 +2161,6 @@ account_list_json() {
     printf '[]\n'
 }
 
-# True (returns 0) if at least one account is signed in.
 has_account() {
     local list
     list=$(account_list_json)
@@ -2413,7 +2168,7 @@ has_account() {
 }
 
 show_sign_in_failure_help() {
-    local out="${1:-}"
+    local out="${1:-$LAST_HZ_OUTPUT}"
     echo -e "${RED}Sign-in did not complete.${NC}"
     if [[ "$out" =~ [Cc]ould\ not\ reach ]] \
         || [[ "$out" =~ [Cc]ould\ not\ connect ]] \
@@ -2429,8 +2184,7 @@ show_sign_in_failure_help() {
         echo -e "${YELLOW}or a firewall/proxy blocking the request.${NC}"
         echo ""
         echo -en "${CYAN}Run a connectivity test now? [y/N]${NC} "
-        local ans
-        read -r ans
+        local ans; read -r ans
         if [[ "$ans" =~ ^[Yy]$ ]]; then
             local all_ok=true
             for h in login.microsoftonline.com api.minecraftservices.com api.mojang.com; do
@@ -2441,11 +2195,8 @@ show_sign_in_failure_help() {
                     all_ok=false
                 fi
             done
-            if $all_ok; then
-                echo -e "${YELLOW}Network OK but sign-in failed — check system clock / AV / firewall.${NC}"
-            else
-                echo -e "${YELLOW}Fix DNS/network/proxy for the FAILing hosts, then retry.${NC}"
-            fi
+            $all_ok && echo -e "${YELLOW}Network OK but sign-in failed — check system clock / AV / firewall.${NC}" \
+                     || echo -e "${YELLOW}Fix DNS/network/proxy for the FAILing hosts, then retry.${NC}"
         fi
     elif [[ -n "$out" ]]; then
         echo -e "${DIM}Last launcher output:${NC}"
@@ -2454,7 +2205,7 @@ show_sign_in_failure_help() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Login Page
+# Login — has `where`
 # ─────────────────────────────────────────────────────────────
 page_login() {
     while true; do
@@ -2466,9 +2217,7 @@ page_login() {
         local account_json
         account_json=$(account_list_json)
         local has=false
-        if [[ "$account_json" != "[]" && -n "$account_json" ]]; then
-            has=true
-        fi
+        [[ "$account_json" != "[]" && -n "$account_json" ]] && has=true
 
         if [[ "$has" == "true" ]]; then
             echo -e "${BOLD}Signed-in account(s):${NC}"
@@ -2485,10 +2234,9 @@ page_login() {
             echo -e "  ${CYAN}[Enter]${NC}  - Continue to Main Menu"
             echo -e "  ${CYAN}switch${NC}   - Force a new login / add another account"
             echo -e "  ${CYAN}list${NC}     - Refresh account list"
+            echo -e "  ${CYAN}where${NC}    - Show launcher context (exe/cwd/log)"
             echo -e "  ${YELLOW}Exit${NC}     - Quit program"
-
             echo -en "${BOLD}${CYAN}> ${NC}"
-            local ans
             read -r ans
 
             if [[ -z "$ans" ]]; then
@@ -2496,68 +2244,83 @@ page_login() {
             elif [[ "$ans" == "switch" ]]; then
                 clear_screen
                 echo -e "${CYAN}Starting sign-in process... Complete the login in your browser.${NC}"
-                local sign_in_out
-                sign_in_out=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" account sign-in 2>&1 | tee -a "$HORIZON_LOG" )
+                run_hz account sign-in
                 echo ""
-                if [[ "$sign_in_out" == *"Signed in as"* ]]; then
+                if [[ "$LAST_HZ_OUTPUT" == *"Signed in as"* ]]; then
                     echo -e "${GREEN}Sign-in successful.${NC}"
                     sleep 1
                 else
-                    show_sign_in_failure_help "$sign_in_out"
+                    show_sign_in_failure_help
                     read -rp "Press Enter after you have finished logging in..."
                 fi
                 return 0
             elif [[ "$ans" == "list" ]]; then
                 continue
+            elif [[ "$ans" == "where" || "$ans" == "ctx" ]]; then
+                clear_screen; write_launcher_context; echo ""
+                read -rp "Press Enter to return..."
             elif [[ "$ans" == "Exit" || "$ans" == "exit" || "$ans" == "0" ]]; then
-                clear_screen
-                exit 0
+                clear_screen; exit 0
             fi
         else
             echo -e "${YELLOW}No account is signed in for this user on this machine.${NC}"
             echo -e "${CYAN}Starting sign-in process... Complete the login in your browser.${NC}"
-            local sign_in_out
-            sign_in_out=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" account sign-in 2>&1 | tee -a "$HORIZON_LOG" )
+            run_hz account sign-in
             echo ""
 
-            if [[ "$sign_in_out" == *"Signed in as"* ]]; then
+            if [[ "$LAST_HZ_OUTPUT" == *"Signed in as"* ]]; then
                 echo -e "${GREEN}Sign-in successful.${NC}"
                 sleep 1
                 return 0
             fi
 
-            # Re-check the account list — more reliable than parsing stdout.
             if has_account; then
                 echo -e "${GREEN}Sign-in successful.${NC}"
                 sleep 1
                 return 0
             fi
 
-            show_sign_in_failure_help "$sign_in_out"
+            show_sign_in_failure_help
             local ans
-            read -rp "Press Enter to retry, 'list' to refresh, or 'Exit' to quit: " ans
+            read -rp "Press Enter to retry, 'list' to refresh, 'where' for context, or 'Exit' to quit: " ans
             if [[ "$ans" == "Exit" || "$ans" == "exit" || "$ans" == "0" ]]; then
-                clear_screen
-                exit 0
+                clear_screen; exit 0
+            fi
+            if [[ "$ans" == "where" || "$ans" == "ctx" ]]; then
+                clear_screen; write_launcher_context; echo ""
+                read -rp "Press Enter to return..."
             fi
         fi
     done
 }
 
 # ─────────────────────────────────────────────────────────────
-# Main Flow
+# Main Flow — has startup banner, get_launcher_version, launcher update
 # ─────────────────────────────────────────────────────────────
 main() {
     locate_launcher || { echo "Cannot find $PROGRAM_NAME"; exit 1; }
     ensure_dependencies || true
+    get_launcher_version
 
-    # ── Auto-update ─────────────────────────────────────────────
+    clear_screen
+    echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
+    echo -e "${BOLD}${PURPLE}  Horizon CLI${NC}"
+    echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
+    write_launcher_context
+    echo -e "${DIM}  (type 'where' from any prompt to see this again)${NC}"
+    echo ""
+    sleep 1.2
+
     if [[ ! -f "$VERSION_FILE" ]]; then
         echo -e "${CYAN}First run – checking for updates...${NC}"
+        update_launcher "true"
+    elif [[ "${HORIZON_FORCE_TUI_UPDATE:-false}" == "true" ]]; then
         update_launcher "true"
     else
         update_launcher "false"
     fi
+
+    update_horizon_launcher
 
     while true; do
         page_login

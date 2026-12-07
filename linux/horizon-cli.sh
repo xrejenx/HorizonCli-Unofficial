@@ -14,20 +14,33 @@ HORIZON_LOG=""
 LAST_HZ_OUTPUT=""
 LAUNCHER_VERSION=""
 
-# ── Version state ─────────────────────────────────────────────
+# ── Version & Source state ────────────────────────────────────
 CLI_VERSION="0.0.0"
 SCRIPT_SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 VERSION_FILE="$(dirname "$SCRIPT_SELF")/.version.txt"
-CLI_REPO="xrejenx/HorizonCli-Unofficial"
-UPDATE_URL="https://github.com/${CLI_REPO}"
-HORIZON_DL_URL="https://playhorizon.dev/download"
-HORIZON_GITLAB_URL="https://gitlab.com/horizon-rust/horizon"
-HORIZON_MIRROR_URL="https://dl.playhorizon.dev"
-REMOTE_VERSION=""
+SOURCE_FILE="$(dirname "$SCRIPT_SELF")/.source.txt"
 
+# Defaults (overridden by .source.txt)
+CLI_REPO="xrejenx/HorizonCli-Unofficial"
+TUI_SOURCE="https://github.com/xrejenx/HorizonCli-Unofficial"
+LAUNCHER_SOURCE="https://gitlab.com/horizon-rust/horizon"
+LAUNCHER_MIRROR="https://dl.playhorizon.dev"
+HORIZON_DL_URL="https://playhorizon.dev/download"
+
+# Load .version.txt
 if [[ -f "$VERSION_FILE" ]]; then
     CLI_VERSION="$(<"$VERSION_FILE")"
     CLI_VERSION="${CLI_VERSION//[[:space:]]/}"
+fi
+
+# Load .source.txt (safely)
+if [[ -f "$SOURCE_FILE" ]]; then
+    source "$SOURCE_FILE" 2>/dev/null || true
+    # Extract repo path for GitHub API calls if TUI_SOURCE is a github URL
+    if [[ "$TUI_SOURCE" =~ github\.com/([^/]+/[^/]+) ]]; then
+        CLI_REPO="${BASH_REMATCH[1]}"
+        CLI_REPO="${CLI_REPO%.git}"
+    fi
 fi
 
 # Colors
@@ -394,8 +407,6 @@ version_compare() {
     return 0
 }
 
-# Extract numeric dotted version "0.2.109" from arbitrary string
-# like "0.2.109-mirror.4". Returns empty if no dotted version found.
 extract_numeric_version() {
     local v="${1:-}"
     if [[ "$v" =~ ([0-9]+\.[0-9]+\.[0-9]+) ]]; then
@@ -405,8 +416,6 @@ extract_numeric_version() {
     fi
 }
 
-# Old launcher (pre-0.2.109) cannot reliably detect GitHub updates,
-# so we need to force `horizon-launcher update` directly.
 launcher_needs_forced_update() {
     [[ -z "$LAUNCHER_VERSION" ]] && return 1
     local num
@@ -419,12 +428,11 @@ launcher_needs_forced_update() {
 # ─────────────────────────────────────────────────────────────
 # TUI release listing / fetching (via GitHub releases page / API)
 # ─────────────────────────────────────────────────────────────
-# Print latest TUI release tag (stripped of leading 'v'). Empty on failure.
 fetch_latest_tui_version() {
     command -v curl >/dev/null 2>&1 || { echo ""; return; }
     local latest_url remote_ver
     latest_url=$(curl -sfIL -o /dev/null -w '%{url_effective}' \
-        "https://github.com/${CLI_REPO}/releases/latest" 2>/dev/null) || latest_url=""
+        "${TUI_SOURCE}/releases/latest" 2>/dev/null) || latest_url=""
     if [[ -z "$latest_url" || "$latest_url" != *"/tag/"* ]]; then
         echo ""; return
     fi
@@ -434,8 +442,6 @@ fetch_latest_tui_version() {
     echo "$remote_ver"
 }
 
-# Print all TUI release tags (newest-first), one per line.
-# Tries GitHub API first, falls back to scraping the releases page.
 fetch_tui_releases() {
     command -v curl >/dev/null 2>&1 || return 0
     local -a versions=()
@@ -451,20 +457,13 @@ fetch_tui_releases() {
                         | sed -E 's/^v//' \
                         | grep -E '^[0-9]+\.[0-9]+\.[0-9]+' \
                         | head -20)
-        else
-            while IFS= read -r v; do
-                [[ -n "$v" ]] && versions+=("$v")
-            done < <(echo "$json" \
-                        | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[0-9]+\.[0-9]+\.[0-9]+[^"]*"' \
-                        | sed -E 's/.*"v?([0-9]+\.[0-9]+\.[0-9]+[^"]*)"/\1/' \
-                        | head -20)
         fi
     fi
 
     # 2) Scrape the releases page as fallback
     if [[ ${#versions[@]} -eq 0 ]]; then
         local page
-        page=$(curl -sfL "https://github.com/${CLI_REPO}/releases" 2>/dev/null) || page=""
+        page=$(curl -sfL "${TUI_SOURCE}/releases" 2>/dev/null) || page=""
         if [[ -n "$page" ]]; then
             while IFS= read -r v; do
                 [[ -n "$v" ]] && versions+=("$v")
@@ -497,20 +496,51 @@ install_tui_version() {
     local tmpdir archive new_bin
     tmpdir=$(mktemp -d)
 
-    local zip_url="https://github.com/${CLI_REPO}/releases/download/v${version}/Horizon-tui-${version}.zip"
-    local tgz_url="https://github.com/${CLI_REPO}/releases/download/v${version}/Horizon-tui-${version}.tar.gz"
+    # Attempt to get the correct URL from GitHub API
+    local api_url="https://api.github.com/repos/${CLI_REPO}/releases/tags/v${version}"
+    local release_json
+    release_json=$(curl -sfL "$api_url" 2>/dev/null) || release_json=""
+    
+    local download_url=""
+    if [[ -n "$release_json" ]] && command -v jq >/dev/null 2>&1; then
+        # Check for zip, then tar.gz, then raw horizon-cli.sh
+        download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name | endswith(".zip")) | .browser_download_url' | head -n1)
+        [[ -z "$download_url" || "$download_url" == "null" ]] && download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name | endswith(".tar.gz")) | .browser_download_url' | head -n1)
+        [[ -z "$download_url" || "$download_url" == "null" ]] && download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name == "horizon-cli.sh") | .browser_download_url' | head -n1)
+    fi
 
-    archive="$tmpdir/horizon-tui.zip"
-    if ! curl -sfL -o "$archive" "$zip_url"; then
-        archive="$tmpdir/horizon-tui.tar.gz"
-        if ! curl -sfL -o "$archive" "$tgz_url"; then
-            err "TUI download failed for v${version} (tried .zip and .tar.gz)."
+    # Fallback if API failed or no assets
+    if [[ -z "$download_url" || "$download_url" == "null" ]]; then
+        download_url="https://github.com/${CLI_REPO}/releases/download/v${version}/Horizon-tui-${version}.zip"
+    fi
+
+    local ext="${download_url##*.}"
+    if [[ "$download_url" == *"horizon-cli.sh" ]]; then
+        ext="sh"
+    fi
+
+    archive="$tmpdir/horizon-tui.$ext"
+    echo -e "${CYAN}Downloading from: $download_url${NC}"
+    
+    if ! curl -sfL -o "$archive" "$download_url"; then
+        # Final fallback to tar.gz if zip failed and we guessed it
+        if [[ "$ext" == "zip" && "$download_url" == *"Horizon-tui-"* ]]; then
+            archive="$tmpdir/horizon-tui.tar.gz"
+            download_url="${download_url%.zip}.tar.gz"
+            echo -e "${CYAN}Retrying with: $download_url${NC}"
+            if ! curl -sfL -o "$archive" "$download_url"; then
+                err "TUI download failed for v${version}."
+                rm -rf "$tmpdir"; return 1
+            fi
+            ext="tar.gz"
+        else
+            err "TUI download failed for v${version}."
             rm -rf "$tmpdir"; return 1
         fi
     fi
 
-    case "$archive" in
-        *.zip)
+    case "$ext" in
+        zip)
             if ! command -v unzip >/dev/null 2>&1; then
                 err "unzip not installed, cannot extract TUI zip."
                 rm -rf "$tmpdir"; return 1
@@ -520,8 +550,11 @@ install_tui_version() {
                 rm -rf "$tmpdir"; return 1
             }
             ;;
-        *.tar.gz|*.tgz)
+        tar.gz|tgz)
             tar -xzf "$archive" -C "$tmpdir"
+            ;;
+        sh)
+            cp "$archive" "$tmpdir/horizon-cli.sh"
             ;;
     esac
 
@@ -558,21 +591,17 @@ update_launcher() {
         warn "Could not fetch remote version. Skipping TUI update check."
         return 0
     fi
-    REMOTE_VERSION="$remote_ver"
 
-    version_compare "$CLI_VERSION" "$REMOTE_VERSION"
+    version_compare "$CLI_VERSION" "$remote_ver"
     local cmp=$?
-    # Only short-circuit when NOT forced AND remote is not strictly newer.
     if [[ "$force" != "true" && $cmp -ne 1 ]]; then return 0; fi
 
-    install_tui_version "$REMOTE_VERSION"
+    install_tui_version "$remote_ver"
 }
 
 # ─────────────────────────────────────────────────────────────
 # Auto-update: Horizon launcher (via `horizon-launcher update`)
 # ─────────────────────────────────────────────────────────────
-# Run `horizon-launcher update` directly (installs newer game build
-# and launcher if available, per launcher docs). Bypasses --check.
 force_update_launcher() {
     if [[ ! -x "$HORIZON_EXE" ]]; then
         err "Launcher executable not found at $HORIZON_EXE"
@@ -597,9 +626,6 @@ update_horizon_launcher() {
     local force="${1:-false}"
     if [[ "${HORIZON_NO_LAUNCHER_UPDATE:-0}" == "1" ]]; then return 0; fi
 
-    # Force update when explicitly requested, OR when our version is
-    # known-old (pre-0.2.109) where `update --check` cannot see GitHub
-    # releases reliably. In that case just run `update` directly.
     if [[ "$force" == "true" ]] || launcher_needs_forced_update; then
         if [[ "$force" != "true" && -n "$LAUNCHER_VERSION" ]]; then
             echo -e "${CYAN}Detected old launcher version ($LAUNCHER_VERSION); forcing update...${NC}"
@@ -643,6 +669,27 @@ update_horizon_launcher() {
     fi
 
     return 0
+}
+
+# ─────────────────────────────────────────────────────────────
+# Log Viewer Page
+# ─────────────────────────────────────────────────────────────
+page_logs() {
+    clear_screen
+    echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
+    echo -e "${BOLD}${PURPLE}  Execution Log Viewer${NC}"
+    echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
+    if [[ -f "$HORIZON_LOG" ]]; then
+        if command -v less >/dev/null 2>&1; then
+            less -R "$HORIZON_LOG"
+        else
+            cat "$HORIZON_LOG"
+        fi
+    else
+        echo "Log file not found."
+    fi
+    echo ""
+    read -rp "Press Enter to return..."
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -697,8 +744,8 @@ page_check_update() {
 
         # Launcher section
         echo -e "${BOLD}${CYAN}-- Launcher --${NC}"
-        echo -e "  ${DIM}Source: ${HORIZON_GITLAB_URL}${NC}"
-        echo -e "  ${DIM}Mirror: ${HORIZON_MIRROR_URL}${NC}"
+        echo -e "  ${DIM}Source: ${LAUNCHER_SOURCE}${NC}"
+        echo -e "  ${DIM}Mirror: ${LAUNCHER_MIRROR}${NC}"
         echo -e "  Current: ${GREEN}${launcher_current:-unknown}${NC}"
         local l0_version="" l0_status=""
         if [[ -n "$launcher_available" ]]; then
@@ -721,7 +768,7 @@ page_check_update() {
 
         # TUI section
         echo -e "${BOLD}${CYAN}-- TUI --${NC}"
-        echo -e "  ${DIM}Repo:   https://github.com/${CLI_REPO}${NC}"
+        echo -e "  ${DIM}Source: ${TUI_SOURCE}${NC}"
         echo -e "  Current: ${GREEN}${CLI_VERSION}${NC}"
         if [[ ${#tui_versions[@]} -eq 0 ]]; then
             echo -e "  ${YELLOW}(could not load release list from GitHub)${NC}"
@@ -785,7 +832,6 @@ page_check_update() {
                     for v in "${tui_versions[@]}"; do
                         [[ "$v" == "$target" ]] && { resolved="$v"; break; }
                     done
-                    # Allow directly specifying a version-looking string
                     if [[ -z "$resolved" && "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
                         resolved="$target"
                     fi
@@ -811,7 +857,6 @@ page_check_update() {
                     sleep 2; continue
                 fi
 
-                # Resolve target
                 local resolved=""
                 if [[ -z "$target" ]]; then
                     resolved="$l0_version"
@@ -829,7 +874,6 @@ page_check_update() {
                     continue
                 fi
 
-                # If already up to date, nothing to do
                 if [[ -z "$launcher_available" ]]; then
                     echo -e "${GREEN}Launcher is already up to date (${launcher_current:-$l0_version}).${NC}"
                     sleep 2; continue
@@ -2414,7 +2458,8 @@ page_main_menu() {
         echo -e "  ${CYAN}4) Skins${NC}"
         echo -e "  ${CYAN}5) Versions${NC}"
         echo -e "  ${CYAN}update${NC} - Update Manager (TUI + Launcher)"
-        echo -e "  ${CYAN}where${NC} - Show launcher context (exe/cwd/log)"
+        echo -e "  ${CYAN}logs${NC}   - View launcher execution log"
+        echo -e "  ${CYAN}where${NC}  - Show launcher context (exe/cwd/log)"
         echo -e "  ${YELLOW}Exit${NC} - Log out"
         echo "──────────────────────────────────────────────────────────────────"
 
@@ -2432,6 +2477,7 @@ page_main_menu() {
                 read -rp "Press Enter to return..." ;;
             5|versions|Versions) page_versions ;;
             update|checkupdate|CheckUpdate|updates) page_check_update ;;
+            logs|log) page_logs ;;
             where|ctx|context)
                 clear_screen
                 write_launcher_context
@@ -2484,18 +2530,18 @@ account_list_json() {
 
     if [[ -n "$name" ]]; then
         if command -v jq >/dev/null 2>&1; then
-            jq -n --arg n "$name" '[{username: $n}]'
+            jq -n --arg n "$name" '[{name: $n}]'
         else
-            printf '[{"username":"%s"}]\n' "$name"
+            printf '[{"name":"%s"}]\n' "$name"
         fi
         return
     fi
 
     if [[ "$plain" =~ (^|[^A-Za-z])Ready([^A-Za-z]|$) ]]; then
         if command -v jq >/dev/null 2>&1; then
-            jq -n '[{username: "(signed in)"}]'
+            jq -n '[{name: "(signed in)"}]'
         else
-            printf '[{"username":"(signed in)"}]\n'
+            printf '[{"name":"(signed in)"}]\n'
         fi
         return
     fi
@@ -2564,7 +2610,7 @@ page_login() {
         if [[ "$has" == "true" ]]; then
             echo -e "${BOLD}Signed-in account(s):${NC}"
             if command -v jq >/dev/null 2>&1; then
-                echo "$account_json" | jq -r '.[] | "  " + (.username // .name // .email // "(unknown)") + (if .active then " (active)" else "" end)'
+                echo "$account_json" | jq -r '.[] | "  " + (.name // .username // .email // "(unknown)") + (if .selected then " (selected)" else "" end) + (if .authentication.state then " [state: " + .authentication.state + "]" else "" end)'
             else
                 echo "$account_json"
             fi
@@ -2577,6 +2623,7 @@ page_login() {
             echo -e "  ${CYAN}switch${NC}   - Force a new login / add another account"
             echo -e "  ${CYAN}list${NC}     - Refresh account list"
             echo -e "  ${CYAN}update${NC}   - Update Manager (TUI + Launcher)"
+            echo -e "  ${CYAN}logs${NC}     - View execution log"
             echo -e "  ${CYAN}where${NC}    - Show launcher context (exe/cwd/log)"
             echo -e "  ${YELLOW}Exit${NC}     - Quit program"
             echo -en "${BOLD}${CYAN}> ${NC}"
@@ -2601,6 +2648,8 @@ page_login() {
                 continue
             elif [[ "$ans" == "update" || "$ans" == "checkupdate" || "$ans" == "CheckUpdate" ]]; then
                 page_check_update
+            elif [[ "$ans" == "logs" || "$ans" == "log" ]]; then
+                page_logs
             elif [[ "$ans" == "where" || "$ans" == "ctx" ]]; then
                 clear_screen; write_launcher_context; echo ""
                 read -rp "Press Enter to return..."
@@ -2627,12 +2676,15 @@ page_login() {
 
             show_sign_in_failure_help
             local ans
-            read -rp "Press Enter to retry, 'list' to refresh, 'update' for Update Manager, 'where' for context, or 'Exit' to quit: " ans
+            read -rp "Press Enter to retry, 'list' to refresh, 'update' for Update Manager, 'logs' for log, 'where' for context, or 'Exit' to quit: " ans
             if [[ "$ans" == "Exit" || "$ans" == "exit" || "$ans" == "0" ]]; then
                 clear_screen; exit 0
             fi
             if [[ "$ans" == "update" || "$ans" == "checkupdate" || "$ans" == "CheckUpdate" ]]; then
                 page_check_update
+            fi
+            if [[ "$ans" == "logs" || "$ans" == "log" ]]; then
+                page_logs
             fi
             if [[ "$ans" == "where" || "$ans" == "ctx" ]]; then
                 clear_screen; write_launcher_context; echo ""

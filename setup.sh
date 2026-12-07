@@ -31,6 +31,12 @@ for c in "$LINUX_DIR/.version.txt" "$SCRIPT_DIR/.version.txt"; do
     [ -f "$c" ] && { VERSION_SRC="$c"; break; }
 done
 
+# Source file — prefer next to the .sh, fall back to repo root
+SOURCE_SRC=""
+for c in "$LINUX_DIR/.source.txt" "$SCRIPT_DIR/.source.txt"; do
+    [ -f "$c" ] && { SOURCE_SRC="$c"; break; }
+done
+
 ICON_SRC="$SCRIPT_DIR/icon/horizontui.png"
 [ -f "$ICON_SRC" ] || ICON_SRC="$SCRIPT_DIR/windows/icon/horizontui.png"
 
@@ -146,7 +152,7 @@ head -1 "$DEST_SCRIPT" | grep -q '^#!' || sed -i '1i #!/usr/bin/env bash' "$DEST
 chmod +x "$DEST_SCRIPT"
 echo "[ OK ] Installed: $DEST_SCRIPT"
 
-# ---------- 3b. Copy .version.txt next to the installed script ----------
+# ---------- 3b. Copy .version.txt & .source.txt next to the installed script ----------
 DEST_VER="$DEST_DIR/.version.txt"
 if [ -n "$VERSION_SRC" ] && [ -f "$VERSION_SRC" ]; then
     cp -f -- "$VERSION_SRC" "$DEST_VER"
@@ -154,6 +160,19 @@ if [ -n "$VERSION_SRC" ] && [ -f "$VERSION_SRC" ]; then
     echo "[ OK ] Copied version file ($VER_VAL) to: $DEST_VER"
 else
     echo "[WARN] .version.txt not found — TUI will start at v0.0.0 and self-update on first run."
+fi
+
+DEST_SOURCE="$DEST_DIR/.source.txt"
+if [ -n "$SOURCE_SRC" ] && [ -f "$SOURCE_SRC" ]; then
+    cp -f -- "$SOURCE_SRC" "$DEST_SOURCE"
+    echo "[ OK ] Copied source file to: $DEST_SOURCE"
+else
+    cat > "$DEST_SOURCE" <<EOF
+TUI_SOURCE="https://github.com/xrejenx/HorizonCli-Unofficial"
+LAUNCHER_SOURCE="https://gitlab.com/horizon-rust/horizon"
+LAUNCHER_MIRROR="https://dl.playhorizon.dev"
+EOF
+    echo "[ OK ] Created default source file at: $DEST_SOURCE"
 fi
 
 # ---------- 4. Icon ----------
@@ -279,6 +298,9 @@ grep -c 'pwsh' "$FISH_DIR/config.fish" 2>/dev/null | \
 [ -f "$DEST_VER" ] && \
     echo "      version file:         yes ($(tr -d '\r\n[:space:]' < "$DEST_VER"))" || \
     echo "      version file:         NO (TUI will self-update)"
+[ -f "$DEST_SOURCE" ] && \
+    echo "      source file:          yes" || \
+    echo "      source file:          NO"
 
 echo ""
 echo "========================================================"

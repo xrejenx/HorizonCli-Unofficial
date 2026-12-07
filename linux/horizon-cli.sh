@@ -321,39 +321,23 @@ write_hz_log_header() {
     ts=$(date '+%Y-%m-%d %H:%M:%S')
     local cmd
     cmd=$(format_hz_args "$@")
-    local sep="════════════════════════════════════════════════════════════"
-    {
-        printf '\n%s\n' "$sep"
-        printf '[%s]\n' "$ts"
-        printf '  EXE: %s\n' "$HORIZON_EXE"
-        printf '  CWD: %s\n' "$HORIZON_DIR"
-        printf '  CMD: %s %s\n' "$PROGRAM_NAME" "$cmd"
-    } >> "$HORIZON_LOG"
+    printf '\n------------------------\n[%s] %s %s\n' "$ts" "$PROGRAM_NAME" "$cmd" >> "$HORIZON_LOG"
 }
 
 write_hz_log_footer() {
     local code="$1"
     local out="$2"
     local err="$3"
-    local status="SUCCESS"
-    if [[ $code -ne 0 ]]; then status="FAILED (Exit $code)"; fi
-
-    {
-        printf '── STDOUT ──────────────────────────────────────────────────\n'
-        if [[ -n "$out" ]]; then
-            printf '%s\n' "$out"
-        else
-            printf '(empty)\n'
-        fi
-        printf '── STDERR ──────────────────────────────────────────────────\n'
-        if [[ -n "$err" ]]; then
-            printf '%s\n' "$err"
-        else
-            printf '(empty)\n'
-        fi
-        printf '────────────────────────────────────────────────────────────\n'
-        printf 'EXIT CODE: %s | STATUS: %s\n\n' "$code" "$status"
-    } >> "$HORIZON_LOG"
+    
+    if [[ -n "$out" ]]; then
+        printf '%s\n' "$out" >> "$HORIZON_LOG"
+    fi
+    if [[ -n "$err" ]]; then
+        printf '%s\n' "$err" >> "$HORIZON_LOG"
+    fi
+    if [[ $code -ne 0 ]]; then
+        printf 'ERROR: Exit code %s\n' "$code" >> "$HORIZON_LOG"
+    fi
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -399,6 +383,27 @@ run_hz() {
 
     write_hz_log_footer "$code" "$LAST_HZ_OUTPUT" "$err_out"
     rm -f "$out_tmp" "$err_tmp"
+    return $code
+}
+
+# Interactive version that doesn't buffer (for sign-in, auth, etc.)
+run_hz_interactive() {
+    write_hz_log_header "$@"
+    LAST_HZ_OUTPUT=""
+
+    local tmp_out
+    tmp_out=$(mktemp)
+
+    (
+        cd "$HORIZON_DIR" || exit 1
+        exec "./$PROGRAM_NAME" "$@"
+    ) 2>&1 | tee "$tmp_out"
+
+    local code=${PIPESTATUS[0]}
+    LAST_HZ_OUTPUT="$(cat "$tmp_out")"
+
+    write_hz_log_footer "$code" "$LAST_HZ_OUTPUT" ""
+    rm -f "$tmp_out"
     return $code
 }
 
@@ -2685,9 +2690,9 @@ page_login() {
             elif [[ "$ans" == "switch" ]]; then
                 clear_screen
                 echo -e "${CYAN}Starting sign-in process... Complete the login in your browser.${NC}"
-                run_hz account sign-in
+                run_hz_interactive account sign-in
                 echo ""
-                if [[ "$LAST_HZ_OUTPUT" == *"Signed in as"* ]]; then
+                if [[ "$LAST_HZ_OUTPUT" == *"Signed in as"* ]] || [[ "$LAST_HZ_OUTPUT" == *"Success"* ]]; then
                     echo -e "${GREEN}Sign-in successful.${NC}"
                     sleep 1
                 else
@@ -2710,10 +2715,10 @@ page_login() {
         else
             echo -e "${YELLOW}No account is signed in for this user on this machine.${NC}"
             echo -e "${CYAN}Starting sign-in process... Complete the login in your browser.${NC}"
-            run_hz account sign-in
+            run_hz_interactive account sign-in
             echo ""
 
-            if [[ "$LAST_HZ_OUTPUT" == *"Signed in as"* ]]; then
+            if [[ "$LAST_HZ_OUTPUT" == *"Signed in as"* ]] || [[ "$LAST_HZ_OUTPUT" == *"Success"* ]]; then
                 echo -e "${GREEN}Sign-in successful.${NC}"
                 sleep 1
                 return 0

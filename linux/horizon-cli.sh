@@ -328,7 +328,31 @@ write_hz_log_header() {
         printf '  EXE: %s\n' "$HORIZON_EXE"
         printf '  CWD: %s\n' "$HORIZON_DIR"
         printf '  CMD: %s %s\n' "$PROGRAM_NAME" "$cmd"
+    } >> "$HORIZON_LOG"
+}
+
+write_hz_log_footer() {
+    local code="$1"
+    local out="$2"
+    local err="$3"
+    local status="SUCCESS"
+    if [[ $code -ne 0 ]]; then status="FAILED (Exit $code)"; fi
+
+    {
+        printf '── STDOUT ──────────────────────────────────────────────────\n'
+        if [[ -n "$out" ]]; then
+            printf '%s\n' "$out"
+        else
+            printf '(empty)\n'
+        fi
+        printf '── STDERR ──────────────────────────────────────────────────\n'
+        if [[ -n "$err" ]]; then
+            printf '%s\n' "$err"
+        else
+            printf '(empty)\n'
+        fi
         printf '────────────────────────────────────────────────────────────\n'
+        printf 'EXIT CODE: %s | STATUS: %s\n\n' "$code" "$status"
     } >> "$HORIZON_LOG"
 }
 
@@ -339,17 +363,16 @@ run_hz() {
     write_hz_log_header "$@"
     LAST_HZ_OUTPUT=""
 
-    local tmp_out
-    tmp_out=$(mktemp)
-    local code=0
+    local out_tmp err_tmp code=0
+    out_tmp=$(mktemp)
+    err_tmp=$(mktemp)
     local -a opened=()
 
     (
         cd "$HORIZON_DIR" || exit 1
         exec "./$PROGRAM_NAME" "$@"
-    ) 2>&1 | while IFS= read -r line; do
+    ) 2> "$err_tmp" | tee "$out_tmp" | while IFS= read -r line; do
         printf '%s\n' "$line"
-        printf '%s\n' "$line" >> "$tmp_out"
         if [[ "$line" =~ (https://[^[:space:]]+) ]]; then
             local url="${BASH_REMATCH[1]%[.,]}"
             local seen=false
@@ -367,28 +390,39 @@ run_hz() {
     done
 
     code=${PIPESTATUS[0]}
-    LAST_HZ_OUTPUT="$(cat "$tmp_out")"
-    {
-        cat "$tmp_out"
-        printf '────────────────────────────────────────────────────────────\nEXIT: %s\n\n' "$code"
-    } >> "$HORIZON_LOG"
-    rm -f "$tmp_out"
+    LAST_HZ_OUTPUT="$(cat "$out_tmp")"
+    local err_out="$(cat "$err_tmp")"
+
+    if [[ -n "$err_out" ]]; then
+        printf '%s\n' "$err_out" >&2
+    fi
+
+    write_hz_log_footer "$code" "$LAST_HZ_OUTPUT" "$err_out"
+    rm -f "$out_tmp" "$err_tmp"
     return $code
 }
 
 run_hz_silent() {
     write_hz_log_header "$@"
-    local out
-    out=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" "$@" 2>&1 )
-    local code=$?
-    LAST_HZ_OUTPUT="$out"
-    if [[ -n "$out" ]]; then
-        printf '%s\n' "$out" >> "$HORIZON_LOG"
-    else
-        echo "(no output)" >> "$HORIZON_LOG"
+    local out_tmp err_tmp code=0
+    out_tmp=$(mktemp)
+    err_tmp=$(mktemp)
+
+    ( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" "$@" > "$out_tmp" 2> "$err_tmp" )
+    code=$?
+
+    LAST_HZ_OUTPUT="$(cat "$out_tmp")"
+    local err_out="$(cat "$err_tmp")"
+
+    if [[ -n "$LAST_HZ_OUTPUT" ]]; then
+        printf '%s\n' "$LAST_HZ_OUTPUT"
     fi
-    printf '────────────────────────────────────────────────────────────\nEXIT: %s\n\n' "$code" >> "$HORIZON_LOG"
-    printf '%s\n' "$out"
+    if [[ -n "$err_out" ]]; then
+        printf '%s\n' "$err_out" >&2
+    fi
+
+    write_hz_log_footer "$code" "$LAST_HZ_OUTPUT" "$err_out"
+    rm -f "$out_tmp" "$err_tmp"
     return $code
 }
 
@@ -426,7 +460,7 @@ launcher_needs_forced_update() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# TUI release listing / fetching (via GitHub releases page / API)
+# TUI release listing / fetching
 # ─────────────────────────────────────────────────────────────
 fetch_latest_tui_version() {
     command -v curl >/dev/null 2>&1 || { echo ""; return; }
@@ -479,7 +513,7 @@ fetch_tui_releases() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Install a specific TUI version (downloads release artifact)
+# Install a specific TUI version
 # ─────────────────────────────────────────────────────────────
 install_tui_version() {
     local version="$1"
@@ -503,7 +537,6 @@ install_tui_version() {
     
     local download_url=""
     if [[ -n "$release_json" ]] && command -v jq >/dev/null 2>&1; then
-        # Check for zip, then tar.gz, then raw horizon-cli.sh
         download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name | endswith(".zip")) | .browser_download_url' | head -n1)
         [[ -z "$download_url" || "$download_url" == "null" ]] && download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name | endswith(".tar.gz")) | .browser_download_url' | head -n1)
         [[ -z "$download_url" || "$download_url" == "null" ]] && download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name == "horizon-cli.sh") | .browser_download_url' | head -n1)
@@ -523,17 +556,31 @@ install_tui_version() {
     echo -e "${CYAN}Downloading from: $download_url${NC}"
     
     if ! curl -sfL -o "$archive" "$download_url"; then
-        # Final fallback to tar.gz if zip failed and we guessed it
+        local success=0
+        # Try zip->tar.gz
         if [[ "$ext" == "zip" && "$download_url" == *"Horizon-tui-"* ]]; then
             archive="$tmpdir/horizon-tui.tar.gz"
             download_url="${download_url%.zip}.tar.gz"
             echo -e "${CYAN}Retrying with: $download_url${NC}"
-            if ! curl -sfL -o "$archive" "$download_url"; then
-                err "TUI download failed for v${version}."
-                rm -rf "$tmpdir"; return 1
-            fi
-            ext="tar.gz"
-        else
+            if curl -sfL -o "$archive" "$download_url"; then success=1; ext="tar.gz"; fi
+        fi
+
+        # Fallback to raw script (try tag with v prefix)
+        if [[ $success -eq 0 ]]; then
+            archive="$tmpdir/horizon-cli.sh"
+            download_url="https://raw.githubusercontent.com/${CLI_REPO}/v${version}/horizon-cli.sh"
+            echo -e "${CYAN}Retrying raw script: $download_url${NC}"
+            if curl -sfL -o "$archive" "$download_url"; then success=1; ext="sh"; fi
+        fi
+
+        # Fallback to raw script (try tag without v prefix)
+        if [[ $success -eq 0 ]]; then
+            download_url="https://raw.githubusercontent.com/${CLI_REPO}/${version}/horizon-cli.sh"
+            echo -e "${CYAN}Retrying raw script: $download_url${NC}"
+            if curl -sfL -o "$archive" "$download_url"; then success=1; ext="sh"; fi
+        fi
+
+        if [[ $success -eq 0 ]]; then
             err "TUI download failed for v${version}."
             rm -rf "$tmpdir"; return 1
         fi
@@ -600,7 +647,7 @@ update_launcher() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-update: Horizon launcher (via `horizon-launcher update`)
+# Auto-update: Horizon launcher
 # ─────────────────────────────────────────────────────────────
 force_update_launcher() {
     if [[ ! -x "$HORIZON_EXE" ]]; then
@@ -2610,7 +2657,11 @@ page_login() {
         if [[ "$has" == "true" ]]; then
             echo -e "${BOLD}Signed-in account(s):${NC}"
             if command -v jq >/dev/null 2>&1; then
-                echo "$account_json" | jq -r '.[] | "  " + (.name // .username // .email // "(unknown)") + (if .selected then " (selected)" else "" end) + (if .authentication.state then " [state: " + .authentication.state + "]" else "" end)'
+                echo "$account_json" | jq -r '.[] | "  " + (.name // .username // .email // "(unknown)") + (if .selected then " (selected)" else "" end) + (if .authentication.state then " [" + .authentication.state + "]" else "" end)'
+                # Check for needs_refresh
+                if echo "$account_json" | jq -e '.[] | select(.authentication.state == "needs_refresh")' >/dev/null 2>&1; then
+                    echo -e "\n${YELLOW}[WARN] Your session needs a refresh. Use 'switch' to re-authenticate.${NC}"
+                fi
             else
                 echo "$account_json"
             fi

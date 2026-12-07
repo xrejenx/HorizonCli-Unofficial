@@ -36,7 +36,6 @@ fi
 # Load .source.txt (safely)
 if [[ -f "$SOURCE_FILE" ]]; then
     source "$SOURCE_FILE" 2>/dev/null || true
-    # Extract repo path for GitHub API calls if TUI_SOURCE is a github URL
     if [[ "$TUI_SOURCE" =~ github\.com/([^/]+/[^/]+) ]]; then
         CLI_REPO="${BASH_REMATCH[1]}"
         CLI_REPO="${CLI_REPO%.git}"
@@ -55,10 +54,15 @@ DIM='\033[2;37m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-info() { echo -e "${CYAN}[INFO]${NC} $*"; }
-ok()   { echo -e "${GREEN}[ OK ]${NC} $*"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-err()  { echo -e "${RED}[FAIL]${NC} $*" >&2; }
+script_log() {
+    [[ -z "${HORIZON_LOG:-}" ]] && return 0
+    local ts=$(date '+%Y-%m-%d %H:%M:%S')
+    printf '[%s] %s\n' "$ts" "$*" >> "$HORIZON_LOG"
+}
+info() { script_log "[INFO] $*"; echo -e "${CYAN}[INFO]${NC} $*"; }
+ok()   { script_log "[ OK ] $*"; echo -e "${GREEN}[ OK ]${NC} $*"; }
+warn() { script_log "[WARN] $*"; echo -e "${YELLOW}[WARN]${NC} $*"; }
+err()  { script_log "[FAIL] $*"; echo -e "${RED}[FAIL]${NC} $*" >&2; }
 
 clear_screen() {
     printf '\033[3J\033[H\033[2J'
@@ -485,7 +489,6 @@ fetch_tui_releases() {
     command -v curl >/dev/null 2>&1 || return 0
     local -a versions=()
 
-    # 1) GitHub API
     local json
     json=$(curl -sfL "https://api.github.com/repos/${CLI_REPO}/releases?per_page=30" 2>/dev/null) || json=""
     if [[ -n "$json" ]]; then
@@ -499,7 +502,6 @@ fetch_tui_releases() {
         fi
     fi
 
-    # 2) Scrape the releases page as fallback
     if [[ ${#versions[@]} -eq 0 ]]; then
         local page
         page=$(curl -sfL "${TUI_SOURCE}/releases" 2>/dev/null) || page=""
@@ -531,87 +533,85 @@ install_tui_version() {
         return 1
     fi
 
-    echo -e "${CYAN}Installing Horizon TUI v${version}...${NC}"
+    info "Installing Horizon TUI v${version}..."
     local tmpdir archive new_bin
     tmpdir=$(mktemp -d)
 
-    # Attempt to get the correct URL from GitHub API
-    local api_url="https://api.github.com/repos/${CLI_REPO}/releases/tags/v${version}"
-    local release_json
-    release_json=$(curl -sfL "$api_url" 2>/dev/null) || release_json=""
-    
-    local download_url=""
-    if [[ -n "$release_json" ]] && command -v jq >/dev/null 2>&1; then
-        download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name | endswith(".zip")) | .browser_download_url' | head -n1)
-        [[ -z "$download_url" || "$download_url" == "null" ]] && download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name | endswith(".tar.gz")) | .browser_download_url' | head -n1)
-        [[ -z "$download_url" || "$download_url" == "null" ]] && download_url=$(echo "$release_json" | jq -r '.assets[]? | select(.name == "horizon-cli.sh") | .browser_download_url' | head -n1)
-    fi
+    local success=0
+    local urls=()
 
-    # Fallback if API failed or no assets
-    if [[ -z "$download_url" || "$download_url" == "null" ]]; then
-        download_url="https://github.com/${CLI_REPO}/releases/download/v${version}/Horizon-tui-${version}.zip"
-    fi
-
-    local ext="${download_url##*.}"
-    if [[ "$download_url" == *"horizon-cli.sh" ]]; then
-        ext="sh"
-    fi
-
-    archive="$tmpdir/horizon-tui.$ext"
-    echo -e "${CYAN}Downloading from: $download_url${NC}"
-    
-    if ! curl -sfL -o "$archive" "$download_url"; then
-        local success=0
-        # Try zip->tar.gz
-        if [[ "$ext" == "zip" && "$download_url" == *"Horizon-tui-"* ]]; then
-            archive="$tmpdir/horizon-tui.tar.gz"
-            download_url="${download_url%.zip}.tar.gz"
-            echo -e "${CYAN}Retrying with: $download_url${NC}"
-            if curl -sfL -o "$archive" "$download_url"; then success=1; ext="tar.gz"; fi
+    # 1. Try API for exact asset URL
+    for tag in "$version" "v$version"; do
+        local api_url="https://api.github.com/repos/${CLI_REPO}/releases/tags/${tag}"
+        local release_json
+        release_json=$(curl -sfL "$api_url" 2>/dev/null) || release_json=""
+        
+        if [[ -n "$release_json" ]] && command -v jq >/dev/null 2>&1; then
+            local dl=$(echo "$release_json" | jq -r '.assets[]? | select(.name | endswith(".zip")) | .browser_download_url' | head -n1)
+            [[ -n "$dl" && "$dl" != "null" ]] && urls+=("$dl")
+            
+            local zipball=$(echo "$release_json" | jq -r '.zipball_url')
+            [[ -n "$zipball" && "$zipball" != "null" ]] && urls+=("$zipball")
+            
+            local tarball=$(echo "$release_json" | jq -r '.tarball_url')
+            [[ -n "$tarball" && "$tarball" != "null" ]] && urls+=("$tarball")
         fi
+    done
 
-        # Fallback to raw script (try tag with v prefix)
-        if [[ $success -eq 0 ]]; then
-            archive="$tmpdir/horizon-cli.sh"
-            download_url="https://raw.githubusercontent.com/${CLI_REPO}/v${version}/horizon-cli.sh"
-            echo -e "${CYAN}Retrying raw script: $download_url${NC}"
-            if curl -sfL -o "$archive" "$download_url"; then success=1; ext="sh"; fi
-        fi
+    # 2. Static fallbacks
+    urls+=(
+        "https://github.com/${CLI_REPO}/releases/download/${version}/Horizon-tui-${version}.zip"
+        "https://github.com/${CLI_REPO}/releases/download/v${version}/Horizon-tui-${version}.zip"
+        "https://github.com/${CLI_REPO}/archive/refs/tags/${version}.zip"
+        "https://github.com/${CLI_REPO}/archive/refs/tags/v${version}.zip"
+        "https://raw.githubusercontent.com/${CLI_REPO}/${version}/horizon-cli.sh"
+        "https://raw.githubusercontent.com/${CLI_REPO}/v${version}/horizon-cli.sh"
+        "https://raw.githubusercontent.com/${CLI_REPO}/${version}/linux/horizon-cli.sh"
+        "https://raw.githubusercontent.com/${CLI_REPO}/v${version}/linux/horizon-cli.sh"
+    )
 
-        # Fallback to raw script (try tag without v prefix)
-        if [[ $success -eq 0 ]]; then
-            download_url="https://raw.githubusercontent.com/${CLI_REPO}/${version}/horizon-cli.sh"
-            echo -e "${CYAN}Retrying raw script: $download_url${NC}"
-            if curl -sfL -o "$archive" "$download_url"; then success=1; ext="sh"; fi
-        fi
-
-        if [[ $success -eq 0 ]]; then
-            err "TUI download failed for v${version}."
-            rm -rf "$tmpdir"; return 1
-        fi
-    fi
-
-    case "$ext" in
-        zip)
-            if ! command -v unzip >/dev/null 2>&1; then
-                err "unzip not installed, cannot extract TUI zip."
-                rm -rf "$tmpdir"; return 1
+    for url in "${urls[@]}"; do
+        echo -e "${CYAN}Trying: $url${NC}"
+        script_log "TUI Download URL: $url"
+        local ext="${url##*.}"
+        archive="$tmpdir/horizon-tui.$ext"
+        
+        if curl -sfL -o "$archive" "$url"; then
+            if file "$archive" | grep -qi "html"; then
+                script_log "Download failed: Got HTML instead of file"
+                continue
             fi
-            unzip -q "$archive" -d "$tmpdir" 2>/dev/null || {
-                err "Failed to extract TUI zip."
-                rm -rf "$tmpdir"; return 1
-            }
-            ;;
-        tar.gz|tgz)
-            tar -xzf "$archive" -C "$tmpdir"
-            ;;
-        sh)
-            cp "$archive" "$tmpdir/horizon-cli.sh"
-            ;;
-    esac
+
+            case "$ext" in
+                zip)
+                    if command -v unzip >/dev/null 2>&1; then
+                        unzip -q "$archive" -d "$tmpdir" 2>/dev/null && success=1
+                    fi
+                    ;;
+                gz)
+                    tar -xzf "$archive" -C "$tmpdir" 2>/dev/null && success=1
+                    ;;
+                sh)
+                    cp "$archive" "$tmpdir/horizon-cli.sh" && success=1
+                    ;;
+                *)
+                    if head -n 1 "$archive" | grep -qE '^#!'; then
+                        cp "$archive" "$tmpdir/horizon-cli.sh" && success=1
+                    fi
+                    ;;
+            esac
+            [[ $success -eq 1 ]] && break
+        fi
+    done
+
+    if [[ $success -eq 0 ]]; then
+        err "TUI download failed for v${version} across all mirrors."
+        rm -rf "$tmpdir"; return 1
+    fi
 
     new_bin=$(find "$tmpdir" -type f -name 'horizon-cli.sh' ! -name '*.tar.gz' ! -name '*.zip' | head -1)
     [[ -z "$new_bin" ]] && new_bin=$(find "$tmpdir" -type f -name 'horizon-cli*' ! -name '*.tar.gz' ! -name '*.zip' | head -1)
+    
     if [[ -z "$new_bin" ]]; then
         err "horizon-cli.sh not found in TUI archive."
         rm -rf "$tmpdir"; return 1
@@ -755,7 +755,6 @@ page_check_update() {
     local launcher_loaded=0
 
     while true; do
-        # ── Fetch launcher info if not loaded ─────────────────
         if (( !launcher_loaded )); then
             clear_screen
             echo -e "${CYAN}Querying launcher update status...${NC}"
@@ -779,7 +778,6 @@ page_check_update() {
             launcher_loaded=1
         fi
 
-        # ── Fetch TUI release list if not loaded ──────────────
         if (( !tui_loaded )); then
             clear_screen
             echo -e "${CYAN}Loading TUI releases from GitHub...${NC}"
@@ -787,14 +785,12 @@ page_check_update() {
             tui_loaded=1
         fi
 
-        # ── Render ────────────────────────────────────────────
         clear_screen
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
         echo -e "${BOLD}${PURPLE}  Update Manager${NC}"
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
         echo ""
 
-        # Launcher section
         echo -e "${BOLD}${CYAN}-- Launcher --${NC}"
         echo -e "  ${DIM}Source: ${LAUNCHER_SOURCE}${NC}"
         echo -e "  ${DIM}Mirror: ${LAUNCHER_MIRROR}${NC}"
@@ -818,7 +814,6 @@ page_check_update() {
         fi
         echo ""
 
-        # TUI section
         echo -e "${BOLD}${CYAN}-- TUI --${NC}"
         echo -e "  ${DIM}Source: ${TUI_SOURCE}${NC}"
         echo -e "  Current: ${GREEN}${CLI_VERSION}${NC}"
@@ -2663,7 +2658,6 @@ page_login() {
             echo -e "${BOLD}Signed-in account(s):${NC}"
             if command -v jq >/dev/null 2>&1; then
                 echo "$account_json" | jq -r '.[] | "  " + (.name // .username // .email // "(unknown)") + (if .selected then " (selected)" else "" end) + (if .authentication.state then " [" + .authentication.state + "]" else "" end)'
-                # Check for needs_refresh
                 if echo "$account_json" | jq -e '.[] | select(.authentication.state == "needs_refresh")' >/dev/null 2>&1; then
                     echo -e "\n${YELLOW}[WARN] Your session needs a refresh. Use 'switch' to re-authenticate.${NC}"
                 fi
@@ -2776,12 +2770,7 @@ main() {
         update_launcher "false"
     fi
 
-    # Launcher update: version-based. If launcher is older than 0.2.109,
-    # its `update --check` cannot see GitHub releases, so we force the update
-    # by calling `horizon-launcher update` directly (which installs the newer
-    # game build + launcher, per launcher docs).
     update_horizon_launcher
-    # Refresh reported version after update
     get_launcher_version
 
     while true; do

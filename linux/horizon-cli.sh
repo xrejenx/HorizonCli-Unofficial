@@ -392,8 +392,49 @@ version_compare() {
     return 0
 }
 
+# ─────────────────────────────────────────────────────────────
+# Version parsing helpers (launcher forced-update detection)
+# ─────────────────────────────────────────────────────────────
+# Extract numeric dotted version "0.2.109" from arbitrary string
+# like "0.2.109-mirror.4". Returns empty if no dotted version found.
+extract_numeric_version() {
+    local v="${1:-}"
+    if [[ "$v" =~ ([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+        echo "${BASH_REMATCH[1]}"
+    else
+        echo ""
+    fi
+}
+
+# Old launcher (pre-0.2.109) cannot reliably detect GitHub updates,
+# so we need to force `horizon-launcher update` directly.
+launcher_needs_forced_update() {
+    [[ -z "$LAUNCHER_VERSION" ]] && return 1
+    local num
+    num=$(extract_numeric_version "$LAUNCHER_VERSION")
+    [[ -z "$num" ]] && return 1
+    version_compare "$num" "0.2.109"
+    [[ $? -eq 1 ]]
+}
+
+# Fetch latest TUI release tag from GitHub. Empty on failure.
+fetch_latest_tui_version() {
+    command -v curl >/dev/null 2>&1 || { echo ""; return; }
+    local latest_url remote_ver
+    latest_url=$(curl -sfIL -o /dev/null -w '%{url_effective}' \
+        "https://github.com/${CLI_REPO}/releases/latest" 2>/dev/null) || latest_url=""
+    if [[ -z "$latest_url" || "$latest_url" != *"/tag/"* ]]; then
+        echo ""; return
+    fi
+    remote_ver="${latest_url##*/}"
+    remote_ver="${remote_ver#v}"
+    remote_ver="${remote_ver//[[:space:]]/}"
+    echo "$remote_ver"
+}
+
 update_launcher() {
     local force="${1:-false}"
+    if [[ "${HORIZON_NO_TUI_UPDATE:-0}" == "1" ]]; then return 0; fi
     if ! command -v curl >/dev/null 2>&1; then
         warn "curl not found – skipping TUI update check."
         return 0
@@ -417,7 +458,8 @@ update_launcher() {
 
     version_compare "$CLI_VERSION" "$REMOTE_VERSION"
     local cmp=$?
-    if [[ "$force" != "true" && $cmp -ge 0 ]]; then return 0; fi
+    # Only short-circuit when NOT forced AND remote is not strictly newer.
+    if [[ "$force" != "true" && $cmp -ne 1 ]]; then return 0; fi
 
     echo -e "${CYAN}Updating Horizon TUI from ${CLI_VERSION} → ${REMOTE_VERSION}...${NC}"
     local tmpdir archive new_bin
@@ -470,8 +512,42 @@ update_launcher() {
 # ─────────────────────────────────────────────────────────────
 # Auto-update: Horizon launcher (VERSION-BASED via launcher CLI)
 # ─────────────────────────────────────────────────────────────
+# Run `horizon-launcher update` directly (installs newer game build
+# and launcher, per launcher docs). Bypasses `update --check`.
+force_update_launcher() {
+    if [[ ! -x "$HORIZON_EXE" ]]; then
+        err "Launcher executable not found at $HORIZON_EXE"
+        return 1
+    fi
+    echo -e "${CYAN}Running 'horizon-launcher update'..."
+    echo -e "${DIM}  (This installs a newer game build and launcher if one is available."
+    echo -e "   Restart the launcher/CLI afterwards for the new launcher to take effect.)${NC}"
+    ( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update )
+    local rc=$?
+    if [[ $rc -eq 0 ]]; then
+        ok "Launcher update finished."
+        get_launcher_version
+        [[ -n "$LAUNCHER_VERSION" ]] && ok "Launcher now reports: $LAUNCHER_VERSION"
+    else
+        warn "horizon-launcher update exited with code $rc."
+    fi
+    return $rc
+}
+
 update_horizon_launcher() {
+    local force="${1:-false}"
     if [[ "${HORIZON_NO_LAUNCHER_UPDATE:-0}" == "1" ]]; then return 0; fi
+
+    # Force update when explicitly requested, OR when our version is
+    # known-old (pre-0.2.109) where `update --check` cannot see GitHub
+    # releases reliably. In that case just run `update` directly.
+    if [[ "$force" == "true" ]] || launcher_needs_forced_update; then
+        if [[ "$force" != "true" && -n "$LAUNCHER_VERSION" ]]; then
+            echo -e "${CYAN}Detected old launcher version ($LAUNCHER_VERSION); forcing update...${NC}"
+        fi
+        force_update_launcher
+        return 0
+    fi
 
     echo -e "${CYAN}Checking for Horizon launcher update...${NC}"
 
@@ -508,6 +584,121 @@ update_horizon_launcher() {
     fi
 
     return 0
+}
+
+# ─────────────────────────────────────────────────────────────
+# CheckUpdate menu — shows TUI + Launcher status and lets user
+# force `horizon-launcher update` (which installs game + launcher).
+# ─────────────────────────────────────────────────────────────
+page_check_update() {
+    while true; do
+        clear_screen
+        echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
+        echo -e "${BOLD}${PURPLE}  Check for Updates${NC}"
+        echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
+
+        # ── TUI section ────────────────────────────────────────
+        echo -e "${BOLD}${CYAN}── Horizon CLI (TUI) ──${NC}"
+        echo -e "  Repo:      ${DIM}https://github.com/${CLI_REPO}${NC}"
+        echo -e "  Installed: ${GREEN}${CLI_VERSION:-unknown}${NC}"
+        local latest_tui
+        latest_tui=$(fetch_latest_tui_version)
+        if [[ -z "$latest_tui" ]]; then
+            echo -e "  Latest:    ${YELLOW}(could not fetch from GitHub)${NC}"
+        else
+            echo -e "  Latest:    ${CYAN}$latest_tui${NC}"
+            version_compare "$CLI_VERSION" "$latest_tui"
+            local cmp=$?
+            if [[ $cmp -eq 0 ]]; then
+                echo -e "  Status:    ${GREEN}Up to date${NC}"
+            elif [[ $cmp -eq 1 ]]; then
+                echo -e "  Status:    ${YELLOW}Update available${NC}"
+            else
+                echo -e "  Status:    ${DIM}Local newer than release${NC}"
+            fi
+        fi
+        echo ""
+
+        # ── Launcher section ───────────────────────────────────
+        echo -e "${BOLD}${CYAN}── Horizon Launcher ──${NC}"
+        echo -e "  Download:  ${DIM}${HORIZON_DL_URL}${NC}"
+        echo -e "  Installed: ${GREEN}${LAUNCHER_VERSION:-unknown}${NC}"
+
+        local check_json l_current="" l_remote=""
+        check_json=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update --check --json 2>/dev/null )
+        if [[ -n "$check_json" ]]; then
+            if command -v jq >/dev/null 2>&1; then
+                l_current=$(echo "$check_json" | jq -r '.launcher_version // empty' 2>/dev/null)
+                l_remote=$(echo "$check_json" | jq -r '.launcher_update // empty' 2>/dev/null)
+            else
+                l_current=$(echo "$check_json" | sed -n 's/.*"launcher_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+                l_remote=$(echo "$check_json" | sed -n 's/.*"launcher_update"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+            fi
+        fi
+
+        if [[ -n "$l_remote" && "$l_remote" != "null" ]]; then
+            echo -e "  Latest:    ${CYAN}$l_remote${NC}"
+            echo -e "  Status:    ${YELLOW}Update available${NC}"
+        elif [[ -n "$check_json" ]]; then
+            echo -e "  Latest:    ${CYAN}${l_current:-same as installed}${NC}"
+            echo -e "  Status:    ${GREEN}Up to date (per --check)${NC}"
+            if launcher_needs_forced_update; then
+                echo -e "  ${YELLOW}Note:      Version looks old (pre-0.2.109); --check may be unreliable.${NC}"
+                echo -e "  ${YELLOW}           Use 'upd-launcher' to force-update.${NC}"
+            fi
+        else
+            echo -e "  Status:    ${YELLOW}Could not query launcher update status${NC}"
+            if launcher_needs_forced_update; then
+                echo -e "  ${YELLOW}           Version looks old; use 'upd-launcher' to force-update.${NC}"
+            fi
+        fi
+        echo ""
+
+        echo -e "${BOLD}Commands:${NC}"
+        echo -e "  ${CYAN}upd-tui${NC}       - Update Horizon CLI (TUI) now"
+        echo -e "  ${CYAN}upd-launcher${NC}  - Force-update Horizon Launcher (runs 'horizon-launcher update')"
+        echo -e "  ${CYAN}upd-both${NC}      - Update both"
+        echo -e "  ${CYAN}refresh (r)${NC}   - Re-check"
+        echo -e "  ${YELLOW}Exit${NC}          - Return"
+        echo "──────────────────────────────────────────────────────────────────"
+        echo -e "${DIM}Note: TUI updates take effect on next launch of horizon-cli.sh.${NC}"
+        echo -e "${DIM}      Launcher updates: restart the launcher afterwards.${NC}"
+        echo -en "${BOLD}${CYAN}update> ${NC}"
+        read -r ucmd
+        [[ -z "$ucmd" ]] && continue
+
+        case "$ucmd" in
+            upd-tui|upd_tui|tui|update-tui)
+                clear_screen
+                update_launcher "true"
+                echo ""
+                read -rp "Press Enter to return..."
+                ;;
+            upd-launcher|upd_launcher|launcher|update-launcher)
+                clear_screen
+                force_update_launcher
+                echo ""
+                read -rp "Press Enter to return..."
+                ;;
+            upd-both|both|update-both)
+                clear_screen
+                update_launcher "true"
+                echo ""
+                force_update_launcher
+                echo ""
+                read -rp "Press Enter to return..."
+                ;;
+            refresh|r|check)
+                continue
+                ;;
+            Exit|exit|0)
+                return 0
+                ;;
+            *)
+                echo "Unknown command."; sleep 1
+                ;;
+        esac
+    done
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -2067,6 +2258,7 @@ page_main_menu() {
         echo -e "  ${CYAN}3) Servers${NC}"
         echo -e "  ${CYAN}4) Skins${NC}"
         echo -e "  ${CYAN}5) Versions${NC}"
+        echo -e "  ${CYAN}update${NC} - Check for updates (TUI + Launcher)"
         echo -e "  ${CYAN}where${NC} - Show launcher context (exe/cwd/log)"
         echo -e "  ${YELLOW}Exit${NC} - Log out"
         echo "──────────────────────────────────────────────────────────────────"
@@ -2084,6 +2276,7 @@ page_main_menu() {
                 echo -e "${YELLOW}Skins are not yet supported via the CLI. Please use the GUI.${NC}"
                 read -rp "Press Enter to return..." ;;
             5|versions|Versions) page_versions ;;
+            update|checkupdate|CheckUpdate) page_check_update ;;
             where|ctx|context)
                 clear_screen
                 write_launcher_context
@@ -2228,6 +2421,7 @@ page_login() {
             echo -e "  ${CYAN}[Enter]${NC}  - Continue to Main Menu"
             echo -e "  ${CYAN}switch${NC}   - Force a new login / add another account"
             echo -e "  ${CYAN}list${NC}     - Refresh account list"
+            echo -e "  ${CYAN}update${NC}   - Check for updates (TUI + Launcher)"
             echo -e "  ${CYAN}where${NC}    - Show launcher context (exe/cwd/log)"
             echo -e "  ${YELLOW}Exit${NC}     - Quit program"
             echo -en "${BOLD}${CYAN}> ${NC}"
@@ -2250,6 +2444,8 @@ page_login() {
                 return 0
             elif [[ "$ans" == "list" ]]; then
                 continue
+            elif [[ "$ans" == "update" || "$ans" == "checkupdate" || "$ans" == "CheckUpdate" ]]; then
+                page_check_update
             elif [[ "$ans" == "where" || "$ans" == "ctx" ]]; then
                 clear_screen; write_launcher_context; echo ""
                 read -rp "Press Enter to return..."
@@ -2276,9 +2472,12 @@ page_login() {
 
             show_sign_in_failure_help
             local ans
-            read -rp "Press Enter to retry, 'list' to refresh, 'where' for context, or 'Exit' to quit: " ans
+            read -rp "Press Enter to retry, 'list' to refresh, 'update' to check updates, 'where' for context, or 'Exit' to quit: " ans
             if [[ "$ans" == "Exit" || "$ans" == "exit" || "$ans" == "0" ]]; then
                 clear_screen; exit 0
+            fi
+            if [[ "$ans" == "update" || "$ans" == "checkupdate" || "$ans" == "CheckUpdate" ]]; then
+                page_check_update
             fi
             if [[ "$ans" == "where" || "$ans" == "ctx" ]]; then
                 clear_screen; write_launcher_context; echo ""
@@ -2301,7 +2500,7 @@ main() {
     echo -e "${BOLD}${PURPLE}  Horizon CLI${NC}"
     echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
     write_launcher_context
-    echo -e "${DIM}  (type 'where' from any prompt to see this again)${NC}"
+    echo -e "${DIM}  (type 'where' from any prompt to see this again; 'update' to check for updates)${NC}"
     echo ""
     sleep 1.2
 
@@ -2314,7 +2513,10 @@ main() {
         update_launcher "false"
     fi
 
-    # Launcher update: version-based, delegating to `horizon-launcher update`
+    # Launcher update: version-based. If launcher is older than 0.2.109,
+    # its `update --check` cannot see GitHub releases, so we force the update
+    # by calling `horizon-launcher update` directly (which installs the newer
+    # game build + launcher, per launcher docs).
     update_horizon_launcher
     # Refresh reported version after update
     get_launcher_version

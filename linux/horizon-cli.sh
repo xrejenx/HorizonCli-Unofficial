@@ -609,6 +609,32 @@ install_tui_version() {
         rm -rf "$tmpdir"; return 1
     fi
 
+    # Check for setup script in the extracted folder
+    local setup_script
+    setup_script=$(find "$tmpdir" -type f \( -name 'setup.sh' -o -name 'setup.bat' \) | head -1)
+    
+    if [[ -n "$setup_script" ]]; then
+        echo -e "${CYAN}Found $(basename "$setup_script") in the update archive. Running it to apply changes...${NC}"
+        chmod +x "$setup_script"
+        
+        # Run setup from its directory
+        ( cd "$(dirname "$setup_script")" && ./"$(basename "$setup_script")" )
+        local setup_rc=$?
+        
+        if [[ $setup_rc -eq 0 ]]; then
+            ok "Setup script finished successfully."
+            # Ensure version file is updated
+            echo "$version" > "$VERSION_FILE"
+            CLI_VERSION="$version"
+            rm -rf "$tmpdir"
+            return 0
+        else
+            warn "Setup script failed (Exit code $setup_rc). Falling back to direct copy."
+        fi
+    fi
+
+    # Fallback: directly copy the script
+    echo -e "${CYAN}setup script not found or failed. Updating horizon-cli.sh directly...${NC}"
     new_bin=$(find "$tmpdir" -type f -name 'horizon-cli.sh' ! -name '*.tar.gz' ! -name '*.zip' | head -1)
     [[ -z "$new_bin" ]] && new_bin=$(find "$tmpdir" -type f -name 'horizon-cli*' ! -name '*.tar.gz' ! -name '*.zip' | head -1)
     

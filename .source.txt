@@ -1,0 +1,6 @@
+-- TUI --
+TUI_SOURCE="https://github.com/xrejenx/HorizonCli-Unofficial"
+
+-- LAUNCHER --
+LAUNCHER_SOURCE="https://gitlab.com/horizon-rust/horizon"
+LAUNCHER_MIRROR="https://dl.playhorizon.dev"

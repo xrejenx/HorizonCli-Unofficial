@@ -21,6 +21,8 @@ VERSION_FILE="$(dirname "$SCRIPT_SELF")/.version.txt"
 CLI_REPO="xrejenx/HorizonCli-Unofficial"
 UPDATE_URL="https://github.com/${CLI_REPO}"
 HORIZON_DL_URL="https://playhorizon.dev/download"
+HORIZON_GITLAB_URL="https://gitlab.com/horizon-rust/horizon"
+HORIZON_MIRROR_URL="https://dl.playhorizon.dev"
 REMOTE_VERSION=""
 
 if [[ -f "$VERSION_FILE" ]]; then
@@ -378,7 +380,7 @@ run_hz_silent() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-update: TUI
+# Version comparison
 # ─────────────────────────────────────────────────────────────
 version_compare() {
     local IFS=.
@@ -392,9 +394,6 @@ version_compare() {
     return 0
 }
 
-# ─────────────────────────────────────────────────────────────
-# Version parsing helpers (launcher forced-update detection)
-# ─────────────────────────────────────────────────────────────
 # Extract numeric dotted version "0.2.109" from arbitrary string
 # like "0.2.109-mirror.4". Returns empty if no dotted version found.
 extract_numeric_version() {
@@ -417,7 +416,10 @@ launcher_needs_forced_update() {
     [[ $? -eq 1 ]]
 }
 
-# Fetch latest TUI release tag from GitHub. Empty on failure.
+# ─────────────────────────────────────────────────────────────
+# TUI release listing / fetching (via GitHub releases page / API)
+# ─────────────────────────────────────────────────────────────
+# Print latest TUI release tag (stripped of leading 'v'). Empty on failure.
 fetch_latest_tui_version() {
     command -v curl >/dev/null 2>&1 || { echo ""; return; }
     local latest_url remote_ver
@@ -432,47 +434,77 @@ fetch_latest_tui_version() {
     echo "$remote_ver"
 }
 
-update_launcher() {
-    local force="${1:-false}"
-    if [[ "${HORIZON_NO_TUI_UPDATE:-0}" == "1" ]]; then return 0; fi
+# Print all TUI release tags (newest-first), one per line.
+# Tries GitHub API first, falls back to scraping the releases page.
+fetch_tui_releases() {
+    command -v curl >/dev/null 2>&1 || return 0
+    local -a versions=()
+
+    # 1) GitHub API
+    local json
+    json=$(curl -sfL "https://api.github.com/repos/${CLI_REPO}/releases?per_page=30" 2>/dev/null) || json=""
+    if [[ -n "$json" ]]; then
+        if command -v jq >/dev/null 2>&1; then
+            while IFS= read -r v; do
+                [[ -n "$v" ]] && versions+=("$v")
+            done < <(echo "$json" | jq -r '.[].tag_name // empty' 2>/dev/null \
+                        | sed -E 's/^v//' \
+                        | grep -E '^[0-9]+\.[0-9]+\.[0-9]+' \
+                        | head -20)
+        else
+            while IFS= read -r v; do
+                [[ -n "$v" ]] && versions+=("$v")
+            done < <(echo "$json" \
+                        | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[0-9]+\.[0-9]+\.[0-9]+[^"]*"' \
+                        | sed -E 's/.*"v?([0-9]+\.[0-9]+\.[0-9]+[^"]*)"/\1/' \
+                        | head -20)
+        fi
+    fi
+
+    # 2) Scrape the releases page as fallback
+    if [[ ${#versions[@]} -eq 0 ]]; then
+        local page
+        page=$(curl -sfL "https://github.com/${CLI_REPO}/releases" 2>/dev/null) || page=""
+        if [[ -n "$page" ]]; then
+            while IFS= read -r v; do
+                [[ -n "$v" ]] && versions+=("$v")
+            done < <(echo "$page" \
+                        | grep -oE '/releases/tag/v?[0-9]+\.[0-9]+\.[0-9]+' \
+                        | sed -E 's|.*/v?||' \
+                        | awk '!seen[$0]++' \
+                        | head -20)
+        fi
+    fi
+
+    printf '%s\n' "${versions[@]}"
+}
+
+# ─────────────────────────────────────────────────────────────
+# Install a specific TUI version (downloads release artifact)
+# ─────────────────────────────────────────────────────────────
+install_tui_version() {
+    local version="$1"
+    if [[ -z "$version" ]]; then
+        err "No TUI version specified."
+        return 1
+    fi
     if ! command -v curl >/dev/null 2>&1; then
-        warn "curl not found – skipping TUI update check."
-        return 0
+        err "curl not found."
+        return 1
     fi
 
-    local latest_url remote_ver
-    latest_url=$(curl -sfIL -o /dev/null -w '%{url_effective}' \
-        "https://github.com/${CLI_REPO}/releases/latest" 2>/dev/null) || latest_url=""
-    if [[ -z "$latest_url" || "$latest_url" != *"/tag/"* ]]; then
-        warn "Could not fetch remote version. Skipping TUI update check."
-        return 0
-    fi
-    remote_ver="${latest_url##*/}"
-    remote_ver="${remote_ver#v}"
-    remote_ver="${remote_ver//[[:space:]]/}"
-    if [[ -z "$remote_ver" ]]; then
-        warn "Could not parse remote version. Skipping TUI update check."
-        return 0
-    fi
-    REMOTE_VERSION="$remote_ver"
-
-    version_compare "$CLI_VERSION" "$REMOTE_VERSION"
-    local cmp=$?
-    # Only short-circuit when NOT forced AND remote is not strictly newer.
-    if [[ "$force" != "true" && $cmp -ne 1 ]]; then return 0; fi
-
-    echo -e "${CYAN}Updating Horizon TUI from ${CLI_VERSION} → ${REMOTE_VERSION}...${NC}"
+    echo -e "${CYAN}Installing Horizon TUI v${version}...${NC}"
     local tmpdir archive new_bin
     tmpdir=$(mktemp -d)
 
-    local zip_url="https://github.com/${CLI_REPO}/releases/download/v${REMOTE_VERSION}/Horizon-tui-${REMOTE_VERSION}.zip"
-    local tgz_url="https://github.com/${CLI_REPO}/releases/download/v${REMOTE_VERSION}/Horizon-tui-${REMOTE_VERSION}.tar.gz"
+    local zip_url="https://github.com/${CLI_REPO}/releases/download/v${version}/Horizon-tui-${version}.zip"
+    local tgz_url="https://github.com/${CLI_REPO}/releases/download/v${version}/Horizon-tui-${version}.tar.gz"
 
     archive="$tmpdir/horizon-tui.zip"
     if ! curl -sfL -o "$archive" "$zip_url"; then
         archive="$tmpdir/horizon-tui.tar.gz"
         if ! curl -sfL -o "$archive" "$tgz_url"; then
-            err "TUI download failed (tried .zip and .tar.gz)."
+            err "TUI download failed for v${version} (tried .zip and .tar.gz)."
             rm -rf "$tmpdir"; return 1
         fi
     fi
@@ -502,18 +534,45 @@ update_launcher() {
 
     cp -f "$new_bin" "$SCRIPT_SELF"
     chmod +x "$SCRIPT_SELF"
-    echo "$REMOTE_VERSION" > "$VERSION_FILE"
-    CLI_VERSION="$REMOTE_VERSION"
-    ok "TUI updated to $REMOTE_VERSION."
+    echo "$version" > "$VERSION_FILE"
+    CLI_VERSION="$version"
+    ok "TUI updated to $version (takes effect on next launch)."
     rm -rf "$tmpdir"
     return 0
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-update: Horizon launcher (VERSION-BASED via launcher CLI)
+# Auto-update: TUI (startup)
+# ─────────────────────────────────────────────────────────────
+update_launcher() {
+    local force="${1:-false}"
+    if [[ "${HORIZON_NO_TUI_UPDATE:-0}" == "1" ]]; then return 0; fi
+    if ! command -v curl >/dev/null 2>&1; then
+        warn "curl not found – skipping TUI update check."
+        return 0
+    fi
+
+    local remote_ver
+    remote_ver=$(fetch_latest_tui_version)
+    if [[ -z "$remote_ver" ]]; then
+        warn "Could not fetch remote version. Skipping TUI update check."
+        return 0
+    fi
+    REMOTE_VERSION="$remote_ver"
+
+    version_compare "$CLI_VERSION" "$REMOTE_VERSION"
+    local cmp=$?
+    # Only short-circuit when NOT forced AND remote is not strictly newer.
+    if [[ "$force" != "true" && $cmp -ne 1 ]]; then return 0; fi
+
+    install_tui_version "$REMOTE_VERSION"
+}
+
+# ─────────────────────────────────────────────────────────────
+# Auto-update: Horizon launcher (via `horizon-launcher update`)
 # ─────────────────────────────────────────────────────────────
 # Run `horizon-launcher update` directly (installs newer game build
-# and launcher, per launcher docs). Bypasses `update --check`.
+# and launcher if available, per launcher docs). Bypasses --check.
 force_update_launcher() {
     if [[ ! -x "$HORIZON_EXE" ]]; then
         err "Launcher executable not found at $HORIZON_EXE"
@@ -587,115 +646,211 @@ update_horizon_launcher() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# CheckUpdate menu — shows TUI + Launcher status and lets user
-# force `horizon-launcher update` (which installs game + launcher).
+# Update Manager page (TUI + Launcher)
 # ─────────────────────────────────────────────────────────────
 page_check_update() {
+    local -a tui_versions=()
+    local launcher_current=""
+    local launcher_available=""
+    local tui_loaded=0
+    local launcher_loaded=0
+
     while true; do
+        # ── Fetch launcher info if not loaded ─────────────────
+        if (( !launcher_loaded )); then
+            clear_screen
+            echo -e "${CYAN}Querying launcher update status...${NC}"
+            launcher_current=""
+            launcher_available=""
+            local check_json
+            check_json=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update --check --json 2>/dev/null )
+            if [[ -n "$check_json" ]]; then
+                if command -v jq >/dev/null 2>&1; then
+                    launcher_current=$(echo "$check_json" | jq -r '.launcher_version // empty' 2>/dev/null)
+                    launcher_available=$(echo "$check_json" | jq -r '.launcher_update // empty' 2>/dev/null)
+                else
+                    launcher_current=$(echo "$check_json" | sed -n 's/.*"launcher_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+                    launcher_available=$(echo "$check_json" | sed -n 's/.*"launcher_update"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+                fi
+            fi
+            [[ "$launcher_available" == "null" ]] && launcher_available=""
+            if [[ -z "$launcher_current" && -n "$LAUNCHER_VERSION" ]]; then
+                launcher_current="$LAUNCHER_VERSION"
+            fi
+            launcher_loaded=1
+        fi
+
+        # ── Fetch TUI release list if not loaded ──────────────
+        if (( !tui_loaded )); then
+            clear_screen
+            echo -e "${CYAN}Loading TUI releases from GitHub...${NC}"
+            mapfile -t tui_versions < <(fetch_tui_releases)
+            tui_loaded=1
+        fi
+
+        # ── Render ────────────────────────────────────────────
         clear_screen
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
-        echo -e "${BOLD}${PURPLE}  Check for Updates${NC}"
+        echo -e "${BOLD}${PURPLE}  Update Manager${NC}"
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
+        echo ""
 
-        # ── TUI section ────────────────────────────────────────
-        echo -e "${BOLD}${CYAN}── Horizon CLI (TUI) ──${NC}"
-        echo -e "  Repo:      ${DIM}https://github.com/${CLI_REPO}${NC}"
-        echo -e "  Installed: ${GREEN}${CLI_VERSION:-unknown}${NC}"
-        local latest_tui
-        latest_tui=$(fetch_latest_tui_version)
-        if [[ -z "$latest_tui" ]]; then
-            echo -e "  Latest:    ${YELLOW}(could not fetch from GitHub)${NC}"
+        # Launcher section
+        echo -e "${BOLD}${CYAN}-- Launcher --${NC}"
+        echo -e "  ${DIM}Source: ${HORIZON_GITLAB_URL}${NC}"
+        echo -e "  ${DIM}Mirror: ${HORIZON_MIRROR_URL}${NC}"
+        echo -e "  Current: ${GREEN}${launcher_current:-unknown}${NC}"
+        local l0_version="" l0_status=""
+        if [[ -n "$launcher_available" ]]; then
+            l0_version="$launcher_available"
+            l0_status=" ${YELLOW}(update available)${NC}"
+        elif [[ -n "$launcher_current" ]]; then
+            l0_version="$launcher_current"
+            l0_status=" ${GREEN}(installed / up to date)${NC}"
+        fi
+        if [[ -n "$l0_version" ]]; then
+            echo -e "  ${BOLD}[L0]${NC} ${CYAN}${l0_version}${NC}${l0_status}"
         else
-            echo -e "  Latest:    ${CYAN}$latest_tui${NC}"
-            version_compare "$CLI_VERSION" "$latest_tui"
-            local cmp=$?
-            if [[ $cmp -eq 0 ]]; then
-                echo -e "  Status:    ${GREEN}Up to date${NC}"
-            elif [[ $cmp -eq 1 ]]; then
-                echo -e "  Status:    ${YELLOW}Update available${NC}"
-            else
-                echo -e "  Status:    ${DIM}Local newer than release${NC}"
-            fi
+            echo -e "  ${YELLOW}(could not query launcher version — is it runnable?)${NC}"
+        fi
+        if [[ -n "$launcher_current" ]] && launcher_needs_forced_update; then
+            echo -e "  ${YELLOW}Note: Version looks old (pre-0.2.109); --check may be unreliable.${NC}"
+            echo -e "  ${YELLOW}      'update launcher l0' will still force-update.${NC}"
         fi
         echo ""
 
-        # ── Launcher section ───────────────────────────────────
-        echo -e "${BOLD}${CYAN}── Horizon Launcher ──${NC}"
-        echo -e "  Download:  ${DIM}${HORIZON_DL_URL}${NC}"
-        echo -e "  Installed: ${GREEN}${LAUNCHER_VERSION:-unknown}${NC}"
-
-        local check_json l_current="" l_remote=""
-        check_json=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update --check --json 2>/dev/null )
-        if [[ -n "$check_json" ]]; then
-            if command -v jq >/dev/null 2>&1; then
-                l_current=$(echo "$check_json" | jq -r '.launcher_version // empty' 2>/dev/null)
-                l_remote=$(echo "$check_json" | jq -r '.launcher_update // empty' 2>/dev/null)
-            else
-                l_current=$(echo "$check_json" | sed -n 's/.*"launcher_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-                l_remote=$(echo "$check_json" | sed -n 's/.*"launcher_update"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-            fi
-        fi
-
-        if [[ -n "$l_remote" && "$l_remote" != "null" ]]; then
-            echo -e "  Latest:    ${CYAN}$l_remote${NC}"
-            echo -e "  Status:    ${YELLOW}Update available${NC}"
-        elif [[ -n "$check_json" ]]; then
-            echo -e "  Latest:    ${CYAN}${l_current:-same as installed}${NC}"
-            echo -e "  Status:    ${GREEN}Up to date (per --check)${NC}"
-            if launcher_needs_forced_update; then
-                echo -e "  ${YELLOW}Note:      Version looks old (pre-0.2.109); --check may be unreliable.${NC}"
-                echo -e "  ${YELLOW}           Use 'upd-launcher' to force-update.${NC}"
-            fi
+        # TUI section
+        echo -e "${BOLD}${CYAN}-- TUI --${NC}"
+        echo -e "  ${DIM}Repo:   https://github.com/${CLI_REPO}${NC}"
+        echo -e "  Current: ${GREEN}${CLI_VERSION}${NC}"
+        if [[ ${#tui_versions[@]} -eq 0 ]]; then
+            echo -e "  ${YELLOW}(could not load release list from GitHub)${NC}"
         else
-            echo -e "  Status:    ${YELLOW}Could not query launcher update status${NC}"
-            if launcher_needs_forced_update; then
-                echo -e "  ${YELLOW}           Version looks old; use 'upd-launcher' to force-update.${NC}"
-            fi
+            local i
+            for i in "${!tui_versions[@]}"; do
+                local tag="[T$i]"
+                local ver="${tui_versions[$i]}"
+                if [[ "$ver" == "$CLI_VERSION" ]]; then
+                    echo -e "  ${BOLD}${tag}${NC} ${CYAN}${ver}${NC} ${GREEN}(installed)${NC}"
+                else
+                    echo -e "  ${BOLD}${tag}${NC} ${CYAN}${ver}${NC}"
+                fi
+            done
         fi
         echo ""
 
-        echo -e "${BOLD}Commands:${NC}"
-        echo -e "  ${CYAN}upd-tui${NC}       - Update Horizon CLI (TUI) now"
-        echo -e "  ${CYAN}upd-launcher${NC}  - Force-update Horizon Launcher (runs 'horizon-launcher update')"
-        echo -e "  ${CYAN}upd-both${NC}      - Update both"
-        echo -e "  ${CYAN}refresh (r)${NC}   - Re-check"
-        echo -e "  ${YELLOW}Exit${NC}          - Return"
         echo "──────────────────────────────────────────────────────────────────"
-        echo -e "${DIM}Note: TUI updates take effect on next launch of horizon-cli.sh.${NC}"
-        echo -e "${DIM}      Launcher updates: restart the launcher afterwards.${NC}"
+        echo -e "${BOLD}Commands:${NC}"
+        echo -e "  ${CYAN}update tui <id|version>${NC}       - Install TUI version  (e.g. 'update tui t3' or 'update tui 0.1.3')"
+        echo -e "  ${CYAN}update launcher <id|version>${NC}  - Update Horizon Launcher (e.g. 'update launcher l0')"
+        echo -e "  ${CYAN}check tui update${NC}              - Refresh TUI release list"
+        echo -e "  ${CYAN}check launcher update${NC}         - Refresh launcher update status"
+        echo -e "  ${YELLOW}Exit${NC}                          - Return to main menu"
+        echo "──────────────────────────────────────────────────────────────────"
+        echo -e "${DIM}Note: launcher update installs newer game build + launcher. Restart launcher afterwards.${NC}"
+        echo -e "${DIM}      TUI update takes effect on next launch of horizon-cli.sh.${NC}"
         echo -en "${BOLD}${CYAN}update> ${NC}"
-        read -r ucmd
-        [[ -z "$ucmd" ]] && continue
+        read -r cmd
+        [[ -z "$cmd" ]] && continue
 
-        case "$ucmd" in
-            upd-tui|upd_tui|tui|update-tui)
+        case "$cmd" in
+            "check tui update"|"check tui"|"check-update-tui")
+                tui_loaded=0
+                ;;
+            "check launcher update"|"check launcher"|"check-update-launcher")
+                launcher_loaded=0
+                ;;
+            "update tui"|"update tui "*)
+                local target="${cmd#update tui}"
+                target="${target# }"
+
+                if [[ -z "$target" ]]; then
+                    echo -e "${YELLOW}Usage: update tui <id|version>  (e.g. 'update tui t3' or 'update tui 0.1.3')${NC}"
+                    sleep 2; continue
+                fi
+
+                if [[ ${#tui_versions[@]} -eq 0 ]]; then
+                    echo -e "${RED}No TUI releases loaded. Try 'check tui update' first.${NC}"
+                    sleep 2; continue
+                fi
+
+                local resolved=""
+                if [[ "$target" =~ ^[Tt]([0-9]+)$ ]]; then
+                    local idx="${BASH_REMATCH[1]}"
+                    if (( idx >= 0 && idx < ${#tui_versions[@]} )); then
+                        resolved="${tui_versions[$idx]}"
+                    fi
+                else
+                    local v
+                    for v in "${tui_versions[@]}"; do
+                        [[ "$v" == "$target" ]] && { resolved="$v"; break; }
+                    done
+                    # Allow directly specifying a version-looking string
+                    if [[ -z "$resolved" && "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+                        resolved="$target"
+                    fi
+                fi
+
+                if [[ -z "$resolved" ]]; then
+                    echo -e "${RED}Invalid TUI id/version: '$target'${NC}"
+                    sleep 2; continue
+                fi
+
                 clear_screen
-                update_launcher "true"
+                install_tui_version "$resolved" || true
                 echo ""
                 read -rp "Press Enter to return..."
+                tui_loaded=0
                 ;;
-            upd-launcher|upd_launcher|launcher|update-launcher)
+            "update launcher"|"update launcher "*)
+                local target="${cmd#update launcher}"
+                target="${target# }"
+
+                if [[ -z "$l0_version" ]]; then
+                    echo -e "${RED}No launcher version available (launcher not runnable?).${NC}"
+                    sleep 2; continue
+                fi
+
+                # Resolve target
+                local resolved=""
+                if [[ -z "$target" ]]; then
+                    resolved="$l0_version"
+                elif [[ "$target" =~ ^[Ll]0?$ ]]; then
+                    resolved="$l0_version"
+                elif [[ "$target" == "$l0_version" ]]; then
+                    resolved="$l0_version"
+                elif [[ -n "$launcher_current" && "$target" == "$launcher_current" ]]; then
+                    echo -e "${GREEN}Launcher is already at '$launcher_current'.${NC}"
+                    sleep 2; continue
+                else
+                    echo -e "${RED}Invalid launcher id/version: '$target'${NC}"
+                    echo -e "${DIM}Available: [L0] $l0_version${NC}"
+                    read -rp "Press Enter..."
+                    continue
+                fi
+
+                # If already up to date, nothing to do
+                if [[ -z "$launcher_available" ]]; then
+                    echo -e "${GREEN}Launcher is already up to date (${launcher_current:-$l0_version}).${NC}"
+                    sleep 2; continue
+                fi
+
                 clear_screen
-                force_update_launcher
+                force_update_launcher || true
                 echo ""
                 read -rp "Press Enter to return..."
+                launcher_loaded=0
                 ;;
-            upd-both|both|update-both)
-                clear_screen
-                update_launcher "true"
-                echo ""
-                force_update_launcher
-                echo ""
-                read -rp "Press Enter to return..."
-                ;;
-            refresh|r|check)
-                continue
+            update|"")
+                tui_loaded=0
+                launcher_loaded=0
                 ;;
             Exit|exit|0)
                 return 0
                 ;;
             *)
-                echo "Unknown command."; sleep 1
+                echo -e "${RED}Unknown command: '$cmd'${NC}"
+                sleep 1
                 ;;
         esac
     done
@@ -2258,7 +2413,7 @@ page_main_menu() {
         echo -e "  ${CYAN}3) Servers${NC}"
         echo -e "  ${CYAN}4) Skins${NC}"
         echo -e "  ${CYAN}5) Versions${NC}"
-        echo -e "  ${CYAN}update${NC} - Check for updates (TUI + Launcher)"
+        echo -e "  ${CYAN}update${NC} - Update Manager (TUI + Launcher)"
         echo -e "  ${CYAN}where${NC} - Show launcher context (exe/cwd/log)"
         echo -e "  ${YELLOW}Exit${NC} - Log out"
         echo "──────────────────────────────────────────────────────────────────"
@@ -2276,7 +2431,7 @@ page_main_menu() {
                 echo -e "${YELLOW}Skins are not yet supported via the CLI. Please use the GUI.${NC}"
                 read -rp "Press Enter to return..." ;;
             5|versions|Versions) page_versions ;;
-            update|checkupdate|CheckUpdate) page_check_update ;;
+            update|checkupdate|CheckUpdate|updates) page_check_update ;;
             where|ctx|context)
                 clear_screen
                 write_launcher_context
@@ -2421,7 +2576,7 @@ page_login() {
             echo -e "  ${CYAN}[Enter]${NC}  - Continue to Main Menu"
             echo -e "  ${CYAN}switch${NC}   - Force a new login / add another account"
             echo -e "  ${CYAN}list${NC}     - Refresh account list"
-            echo -e "  ${CYAN}update${NC}   - Check for updates (TUI + Launcher)"
+            echo -e "  ${CYAN}update${NC}   - Update Manager (TUI + Launcher)"
             echo -e "  ${CYAN}where${NC}    - Show launcher context (exe/cwd/log)"
             echo -e "  ${YELLOW}Exit${NC}     - Quit program"
             echo -en "${BOLD}${CYAN}> ${NC}"
@@ -2472,7 +2627,7 @@ page_login() {
 
             show_sign_in_failure_help
             local ans
-            read -rp "Press Enter to retry, 'list' to refresh, 'update' to check updates, 'where' for context, or 'Exit' to quit: " ans
+            read -rp "Press Enter to retry, 'list' to refresh, 'update' for Update Manager, 'where' for context, or 'Exit' to quit: " ans
             if [[ "$ans" == "Exit" || "$ans" == "exit" || "$ans" == "0" ]]; then
                 clear_screen; exit 0
             fi
@@ -2500,7 +2655,7 @@ main() {
     echo -e "${BOLD}${PURPLE}  Horizon CLI${NC}"
     echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
     write_launcher_context
-    echo -e "${DIM}  (type 'where' from any prompt to see this again; 'update' to check for updates)${NC}"
+    echo -e "${DIM}  (type 'where' from any prompt to see this again; 'update' to open Update Manager)${NC}"
     echo ""
     sleep 1.2
 

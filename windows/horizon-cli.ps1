@@ -56,12 +56,30 @@ $script:LAST_HZ_OUTPUT    = ""
 
 # ── Version state ─────────────────────────────────────────────
 $script:VERSION_FILE      = if ($PSScriptRoot) { Join-Path $PSScriptRoot ".version.txt" } else { Join-Path (Get-Location) ".version.txt" }
+$script:SOURCE_FILE       = if ($PSScriptRoot) { Join-Path $PSScriptRoot ".source.txt" } else { Join-Path (Get-Location) ".source.txt" }
+
 $script:CLI_VERSION       = if (Test-Path -LiteralPath $script:VERSION_FILE) { (Get-Content -LiteralPath $script:VERSION_FILE -Raw).Trim() } else { "" }
 $script:LAUNCHER_VERSION  = ""
 
 $script:CLI_REPO          = "xrejenx/HorizonCli-Unofficial"
-$script:UPDATE_API        = "https://api.github.com/repos/$($script:CLI_REPO)"
+$script:TUI_SOURCE        = "https://github.com/xrejenx/HorizonCli-Unofficial"
+$script:LAUNCHER_SOURCE   = "https://gitlab.com/horizon-rust/horizon"
+$script:LAUNCHER_MIRROR   = "https://dl.playhorizon.dev"
 $script:HORIZON_DL_URL    = "https://playhorizon.dev/download"
+
+# Load .source.txt if it exists
+if (Test-Path -LiteralPath $script:SOURCE_FILE) {
+    $srcContent = Get-Content -LiteralPath $script:SOURCE_FILE -Raw
+    if ($srcContent -match 'TUI_SOURCE\s*=\s*"([^"]+)"') { $script:TUI_SOURCE = $Matches[1] }
+    if ($srcContent -match 'CLI_REPO\s*=\s*"([^"]+)"')   { $script:CLI_REPO = $Matches[1] }
+    if ($srcContent -match 'LAUNCHER_SOURCE\s*=\s*"([^"]+)"') { $script:LAUNCHER_SOURCE = $Matches[1] }
+    if ($srcContent -match 'LAUNCHER_MIRROR\s*=\s*"([^"]+)"') { $script:LAUNCHER_MIRROR = $Matches[1] }
+    
+    # Derive repo from github URL if CLI_REPO isn't explicitly set
+    if ($script:TUI_SOURCE -match 'github\.com/([^/]+/[^/]+)') {
+        $script:CLI_REPO = $Matches[1] -replace '\.git$', ''
+    }
+}
 
 # ─────────────────────────────────────────────────────────────
 # Colors
@@ -337,105 +355,7 @@ function Test-SameFile {
 }
 
 # ─────────────────────────────────────────────────────────────
-# TUI auto-update
-# ─────────────────────────────────────────────────────────────
-function Test-TuiUpdate {
-    param([switch]$Force)
-
-    $remote = Get-RemoteTuiVersion
-    if (-not $remote) {
-        Write-Host "${script:YELLOW}No releases/tags found for $($script:CLI_REPO). Skipping TUI update.${script:NC}"
-        return $false
-    }
-
-    $cmp = Compare-Versions -Current $script:CLI_VERSION -Remote $remote
-    if (-not $Force -and $cmp -ge 0) { return $false }
-
-    Write-Host "${script:CYAN}Updating Horizon TUI from '$($script:CLI_VERSION)' -> '$remote'...${script:NC}"
-
-    $zipUrl = "https://github.com/$($script:CLI_REPO)/releases/download/v$remote/Horizon-tui-$remote.zip"
-    $tmp = Join-Path $env:TEMP "horizon-tui-update-$(Get-Random)"
-    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-
-    try {
-        $zipPath = Join-Path $tmp "tui.zip"
-        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
-
-        $ps1 = Get-ChildItem -Path $tmp -Filter "*.ps1" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        $bat = Get-ChildItem -Path $tmp -Filter "*.bat" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-
-        if ($ps1) {
-            Copy-Item -LiteralPath $ps1.FullName -Destination $PSCommandPath -Force
-            Write-Host "${script:GREEN}TUI updated (.ps1).${script:NC}"
-        } elseif ($bat) {
-            $batDest = Join-Path (Split-Path -Parent $PSCommandPath) "horizon-cli.bat"
-            Copy-Item -LiteralPath $bat.FullName -Destination $batDest -Force
-            Write-Host "${script:YELLOW}Zip had no .ps1 — wrote new .bat to $batDest.${script:NC}"
-        } else {
-            Write-Host "${script:RED}No .ps1 or .bat found in TUI zip.${script:NC}"
-            return $false
-        }
-
-        Set-Content -LiteralPath $script:VERSION_FILE -Value $remote -Encoding UTF8
-        $script:CLI_VERSION = $remote
-        Write-Host "${script:GREEN}TUI updated to $remote.${script:NC}"
-        return $true
-    } catch {
-        Write-Host "${script:RED}TUI update failed: $_${script:NC}"
-        return $false
-    } finally {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
-# ─────────────────────────────────────────────────────────────
-# Horizon launcher auto-update (VERSION-BASED via launcher CLI)
-# ─────────────────────────────────────────────────────────────
-function Update-HorizonLauncher {
-    Write-Host "${script:CYAN}Checking for Horizon launcher update...${script:NC}"
-
-    $checkJson = Invoke-HzSilent update --check --json
-    if ([string]::IsNullOrWhiteSpace($checkJson)) {
-        Write-Host "${script:YELLOW}Could not query launcher update status.${script:NC}"
-        return
-    }
-
-    $currentVer = ""
-    $remoteVer  = ""
-
-    try {
-        $obj = $checkJson | ConvertFrom-Json -ErrorAction Stop
-        if ($obj.PSObject.Properties.Name -contains 'launcher_version' -and $obj.launcher_version) {
-            $currentVer = "$($obj.launcher_version)"
-        }
-        if ($obj.PSObject.Properties.Name -contains 'launcher_update' -and $obj.launcher_update) {
-            $remoteVer = "$($obj.launcher_update)"
-        }
-    } catch {
-        Write-Host "${script:YELLOW}Could not parse launcher update JSON.${script:NC}"
-        return
-    }
-
-    if ([string]::IsNullOrEmpty($remoteVer) -or $remoteVer -eq 'null') {
-        Write-Host "${script:GREEN}Horizon launcher is up-to-date ($currentVer).${script:NC}"
-        return
-    }
-
-    Write-Host "${script:CYAN}Updating Horizon launcher from $currentVer -> $remoteVer...${script:NC}"
-
-    Invoke-Hz update
-
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "${script:GREEN}Horizon launcher updated to $remoteVer.${script:NC}"
-        $script:LAUNCHER_VERSION = $remoteVer
-    } else {
-        Write-Host "${script:YELLOW}Launcher update command exited with code $LASTEXITCODE.${script:NC}"
-    }
-}
-
-# ─────────────────────────────────────────────────────────────
-# Execution Functions
+# Logging helpers
 # ─────────────────────────────────────────────────────────────
 function Format-HzArgs {
     param([string[]]$HzArgs)
@@ -450,16 +370,21 @@ function Write-HzLogHeader {
     param([string[]]$HzArgs)
     $ts  = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $cmd = Format-HzArgs $HzArgs
-    $sep = "════════════════════════════════════════════════════════════"
-    $hdr = "`n$sep"
-    $hdr += "`n[$ts]"
-    $hdr += "`n  EXE: $($script:HORIZON_EXE)"
-    $hdr += "`n  CWD: $($script:HORIZON_DIR)"
-    $hdr += "`n  CMD: $($script:PROGRAM_NAME) $cmd"
-    $hdr += "`n────────────────────────────────────────────────────────────"
+    $hdr = "`n------------------------"
+    $hdr += "`n[$ts] $($script:PROGRAM_NAME) $cmd"
     Add-Content -LiteralPath $script:HORIZON_LOG -Value $hdr -Encoding UTF8
 }
 
+function Write-HzLogFooter {
+    param([int]$ExitCode, [string]$StdOut, [string]$StdErr)
+    if (-not [string]::IsNullOrEmpty($StdOut)) { Add-Content -LiteralPath $script:HORIZON_LOG -Value $StdOut -Encoding UTF8 }
+    if (-not [string]::IsNullOrEmpty($StdErr)) { Add-Content -LiteralPath $script:HORIZON_LOG -Value $StdErr -Encoding UTF8 }
+    if ($ExitCode -ne 0) { Add-Content -LiteralPath $script:HORIZON_LOG -Value "ERROR: Exit code $ExitCode" -Encoding UTF8 }
+}
+
+# ─────────────────────────────────────────────────────────────
+# Execution Functions
+# ─────────────────────────────────────────────────────────────
 function Invoke-Hz {
     param([Parameter(ValueFromRemainingArguments=$true)][string[]]$HzArgs)
     if ($null -eq $HzArgs) { $HzArgs = @() }
@@ -473,7 +398,6 @@ function Invoke-Hz {
             $line = "$_"
             Write-Host $line
             [void]$captured.Add($line)
-            Add-Content -LiteralPath $script:HORIZON_LOG -Value $line -Encoding UTF8
             if ($line -match 'https://\S+') {
                 $url = $Matches[0] -replace '[\.,]$', ''
                 try { Start-Process $url } catch { }
@@ -481,7 +405,28 @@ function Invoke-Hz {
         }
         $exit = $LASTEXITCODE
         $script:LAST_HZ_OUTPUT = ($captured -join "`n")
-        Add-Content -LiteralPath $script:HORIZON_LOG -Value "────────────────────────────────────────────────────────────`nEXIT: $exit`n" -Encoding UTF8
+        Write-HzLogFooter $exit $script:LAST_HZ_OUTPUT ""
+        return $exit
+    } finally {
+        Pop-Location
+    }
+}
+
+function Invoke-HzInteractive {
+    param([Parameter(ValueFromRemainingArguments=$true)][string[]]$HzArgs)
+    if ($null -eq $HzArgs) { $HzArgs = @() }
+
+    Write-HzLogHeader $HzArgs
+    $script:LAST_HZ_OUTPUT = ""
+    Push-Location $script:HORIZON_DIR
+    try {
+        $tmpOut = Join-Path $env:TEMP "hz_out_$(Get-Random).txt"
+        & $script:HORIZON_EXE @HzArgs 2>&1 | Tee-Object -FilePath $tmpOut
+        $exit = $LASTEXITCODE
+        $out = if (Test-Path $tmpOut) { Get-Content $tmpOut -Raw } else { "" }
+        Remove-Item $tmpOut -Force -ErrorAction SilentlyContinue
+        $script:LAST_HZ_OUTPUT = $out
+        Write-HzLogFooter $exit $out ""
         return $exit
     } finally {
         Pop-Location
@@ -525,18 +470,375 @@ function Invoke-HzSilent {
         }
 
         if ($outStr) {
-            Add-Content -LiteralPath $script:HORIZON_LOG -Value $outStr -Encoding UTF8
+            Write-HzLogFooter $exit $outStr ""
         } else {
-            Add-Content -LiteralPath $script:HORIZON_LOG -Value "(no output)" -Encoding UTF8
+            Write-HzLogFooter $exit "(no output)" ""
         }
-        Add-Content -LiteralPath $script:HORIZON_LOG -Value "────────────────────────────────────────────────────────────`nEXIT: $exit`n" -Encoding UTF8
         return $outStr
     } catch {
-        Add-Content -LiteralPath $script:HORIZON_LOG -Value "SPAWN ERROR: $_" -Encoding UTF8
+        Write-HzLogFooter 1 "" "SPAWN ERROR: $_"
         return ""
     }
 }
 
+# ─────────────────────────────────────────────────────────────
+# TUI Version Manager
+# ─────────────────────────────────────────────────────────────
+function Install-TuiVersion {
+    param([string]$Version)
+    
+    if ([string]::IsNullOrEmpty($Version)) {
+        Write-Host "${script:RED}No TUI version specified.${script:NC}"
+        return $false
+    }
+    
+    Write-Host "${script:CYAN}Installing Horizon TUI v$Version...${script:NC}"
+    $tmpdir = Join-Path $env:TEMP "horizon-tui-update-$(Get-Random)"
+    New-Item -ItemType Directory -Path $tmpdir -Force | Out-Null
+
+    $success = $false
+    $urls = @()
+
+    # 1. Try API for exact asset URL
+    foreach ($tag in @($Version, "v$Version")) {
+        $apiUrl = "https://api.github.com/repos/$($script:CLI_REPO)/releases/tags/$tag"
+        try {
+            $r = Invoke-WebRequest -Uri $apiUrl -UseBasicParsing -Headers @{"User-Agent"="horizon-cli"} -ErrorAction Stop
+            $json = $r.Content | ConvertFrom-Json
+            $zipAsset = $json.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
+            if ($zipAsset) { $urls += $zipAsset.browser_download_url }
+            if ($json.zipball_url) { $urls += $json.zipball_url }
+            if ($json.tarball_url) { $urls += $json.tarball_url }
+        } catch { }
+    }
+
+    # 2. Static fallbacks
+    $urls += @(
+        "https://github.com/$($script:CLI_REPO)/releases/download/$Version/Horizon-tui-$Version.zip",
+        "https://github.com/$($script:CLI_REPO)/releases/download/v$Version/Horizon-tui-$Version.zip",
+        "https://github.com/$($script:CLI_REPO)/archive/refs/tags/$Version.zip",
+        "https://github.com/$($script:CLI_REPO)/archive/refs/tags/v$Version.zip",
+        "https://raw.githubusercontent.com/$($script:CLI_REPO)/$Version/horizon-cli.ps1",
+        "https://raw.githubusercontent.com/$($script:CLI_REPO)/v$Version/horizon-cli.ps1",
+        "https://raw.githubusercontent.com/$($script:CLI_REPO)/$Version/linux/horizon-cli.sh",
+        "https://raw.githubusercontent.com/$($script:CLI_REPO)/v$Version/linux/horizon-cli.sh"
+    )
+
+    foreach ($url in $urls) {
+        Write-Host "${script:CYAN}Trying: $url${script:NC}"
+        $ext = [System.IO.Path]::GetExtension($url)
+        if ([string]::IsNullOrEmpty($ext)) { $ext = ".tmp" }
+        $archive = Join-Path $tmpdir "horizon-tui$ext"
+
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing -Headers @{"User-Agent"="horizon-cli"} -ErrorAction Stop
+            if ((Get-Content -LiteralPath $archive -TotalCount 1) -match '<html') { continue }
+
+            if ($ext -eq ".zip") {
+                Expand-Archive -LiteralPath $archive -DestinationPath $tmpdir -Force
+                $success = $true
+            } elseif ($ext -eq ".tmp" -or $ext -eq ".ps1" -or $ext -eq ".sh") {
+                $dest = Join-Path $tmpdir "horizon-cli.ps1"
+                Copy-Item $archive $dest -Force
+                $success = $true
+            }
+        } catch { }
+        if ($success) { break }
+    }
+
+    if (-not $success) {
+        Write-Host "${script:RED}TUI download failed across all mirrors.${script:NC}"
+        Remove-Item $tmpdir -Recurse -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+
+    # Check for setup script
+    $setupScript = Get-ChildItem -Path $tmpdir -Recurse -Include "setup.ps1","setup.bat","setup.sh","setup" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($setupScript) {
+        Write-Host "${script:CYAN}Found $($setupScript.Name) in update archive. Running it to apply changes...${script:NC}"
+        $wd = $setupScript.DirectoryName
+        Push-Location $wd
+        try {
+            if ($setupScript.Extension -eq ".ps1") { & $setupScript.FullName }
+            elseif ($setupScript.Extension -eq ".bat") { & cmd.exe /c $setupScript.FullName }
+            else { & bash $setupScript.FullName } # e.g., git bash
+            $setupRc = $LASTEXITCODE
+        } catch {
+            $setupRc = 1
+        }
+        Pop-Location
+
+        if ($setupRc -eq 0 -or $null -eq $setupRc) {
+            Write-Host "${script:GREEN}Setup script finished successfully.${script:NC}"
+            Set-Content -LiteralPath $script:VERSION_FILE -Value $Version -Encoding UTF8
+            $script:CLI_VERSION = $Version
+            Remove-Item $tmpdir -Recurse -Force -ErrorAction SilentlyContinue
+            return $true
+        } else {
+            Write-Host "${script:YELLOW}Setup script failed (Exit $setupRc). Falling back to direct copy.${script:NC}"
+        }
+    }
+
+    # Fallback: direct copy
+    Write-Host "${script:CYAN}Updating horizon-cli script directly...${script:NC}"
+    $newBin = Get-ChildItem -Path $tmpdir -Filter "horizon-cli*" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $newBin) {
+        Write-Host "${script:RED}horizon-cli script not found in archive.${script:NC}"
+        Remove-Item $tmpdir -Recurse -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+
+    Copy-Item -LiteralPath $newBin.FullName -Destination $PSCommandPath -Force
+    Set-Content -LiteralPath $script:VERSION_FILE -Value $Version -Encoding UTF8
+    $script:CLI_VERSION = $Version
+    Write-Host "${script:GREEN}TUI updated to $Version (takes effect on next launch).${script:NC}"
+    Remove-Item $tmpdir -Recurse -Force -ErrorAction SilentlyContinue
+    return $true
+}
+
+function Test-TuiUpdate {
+    param([switch]$Force)
+    
+    $remote = Get-RemoteTuiVersion
+    if (-not $remote) {
+        Write-Host "${script:YELLOW}No releases/tags found. Skipping TUI update.${script:NC}"
+        return $false
+    }
+
+    $cmp = Compare-Versions -Current $script:CLI_VERSION -Remote $remote
+    if (-not $Force -and $cmp -ge 0) { return $false }
+
+    Install-TuiVersion -Version $remote
+}
+
+# ─────────────────────────────────────────────────────────────
+# Horizon launcher auto-update
+# ─────────────────────────────────────────────────────────────
+function Update-HorizonLauncher {
+    param([switch]$Force)
+    
+    if ($env:HORIZON_NO_LAUNCHER_UPDATE -eq "1") { return }
+
+    $needsForce = $false
+    if ($script:LAUNCHER_VERSION -match '([0-9]+\.[0-9]+\.[0-9]+)') {
+        $num = $Matches[1]
+        if ((Compare-Versions -Current $num -Remote "0.2.109") -lt 0) { $needsForce = $true }
+    }
+
+    if ($Force -or $needsForce) {
+        Write-Host "${script:CYAN}Running 'horizon-launcher update'...${script:NC}"
+        Invoke-Hz update
+        if ($LASTEXITCODE -eq 0) {
+            Ok "Launcher update finished."
+            Get-LauncherVersion | Out-Null
+        }
+        return
+    }
+
+    Write-Host "${script:CYAN}Checking for Horizon launcher update...${script:NC}"
+    $checkJson = Invoke-HzSilent update --check --json
+    if ([string]::IsNullOrWhiteSpace($checkJson)) {
+        Warn "Could not query launcher update status."
+        return
+    }
+
+    $currentVer = ""
+    $remoteVer  = ""
+    try {
+        $obj = $checkJson | ConvertFrom-Json -ErrorAction Stop
+        if ($obj.launcher_version) { $currentVer = "$($obj.launcher_version)" }
+        if ($obj.launcher_update)  { $remoteVer = "$($obj.launcher_update)" }
+    } catch { }
+
+    if ([string]::IsNullOrEmpty($remoteVer) -or $remoteVer -eq 'null') {
+        Ok "Horizon launcher is up-to-date ($currentVer)."
+        return
+    }
+
+    Write-Host "${script:CYAN}Updating Horizon launcher from $currentVer -> $remoteVer...${script:NC}"
+    Invoke-Hz update
+    if ($LASTEXITCODE -eq 0) {
+        Ok "Horizon launcher updated to $remoteVer."
+        $script:LAUNCHER_VERSION = $remoteVer
+    } else {
+        Warn "Launcher update exited with code $LASTEXITCODE."
+    }
+}
+
+# ─────────────────────────────────────────────────────────────
+# Update Manager Page
+# ─────────────────────────────────────────────────────────────
+function Page-CheckUpdate {
+    $tuiVersions = @()
+    $launcherCurrent = ""
+    $launcherAvailable = ""
+    $tuiLoaded = $false
+    $launcherLoaded = $false
+
+    while ($true) {
+        if (-not $launcherLoaded) {
+            Clear-Screen
+            Write-Host "${script:CYAN}Querying launcher update status...${script:NC}"
+            $checkJson = Invoke-HzSilent update --check --json
+            if ($checkJson) {
+                try {
+                    $obj = $checkJson | ConvertFrom-Json -ErrorAction Stop
+                    if ($obj.launcher_version) { $launcherCurrent = "$($obj.launcher_version)" }
+                    if ($obj.launcher_update)  { $launcherAvailable = "$($obj.launcher_update)" }
+                } catch { }
+            }
+            if (-not $launcherCurrent) { $launcherCurrent = $script:LAUNCHER_VERSION }
+            $launcherLoaded = $true
+        }
+
+        if (-not $tuiLoaded) {
+            Clear-Screen
+            Write-Host "${script:CYAN}Loading TUI releases from GitHub...${script:NC}"
+            $tuiVersions = @()
+            try {
+                $r = Invoke-WebRequest -Uri "https://api.github.com/repos/$($script:CLI_REPO)/releases?per_page=30" -UseBasicParsing -Headers @{"User-Agent"="horizon-cli"} -ErrorAction Stop
+                $json = $r.Content | ConvertFrom-Json
+                $tuiVersions = @($json | ForEach-Object { $_.tag_name -replace '^v', '' } | Where-Object { $_ -match '^\d+\.\d+\.\d+' } | Select-Object -First 20)
+            } catch { }
+            $tuiLoaded = $true
+        }
+
+        Clear-Screen
+        Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
+        Write-Host "${script:BOLD}${script:PURPLE}  Update Manager${script:NC}"
+        Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
+        Write-Host ""
+
+        Write-Host "${script:BOLD}${script:CYAN}-- Launcher --${script:NC}"
+        Write-Host "  ${script:DIM}Source: $($script:LAUNCHER_SOURCE)${script:NC}"
+        Write-Host "  ${script:DIM}Mirror: $($script:LAUNCHER_MIRROR)${script:NC}"
+        Write-Host "  Current: ${script:GREEN}$launcherCurrent${script:NC}"
+        
+        $l0Version = ""
+        $l0Status = ""
+        if ($launcherAvailable) {
+            $l0Version = $launcherAvailable
+            $l0Status = " ${script:YELLOW}(update available)${script:NC}"
+        } elseif ($launcherCurrent) {
+            $l0Version = $launcherCurrent
+            $l0Status = " ${script:GREEN}(installed / up to date)${script:NC}"
+        }
+        
+        if ($l0Version) {
+            Write-Host "  ${script:BOLD}[L0]${script:NC} ${script:CYAN}$l0Version${script:NC}$l0Status"
+        } else {
+            Write-Host "  ${script:YELLOW}(could not query launcher version)${script:NC}"
+        }
+        Write-Host ""
+
+        Write-Host "${script:BOLD}${script:CYAN}-- TUI --${script:NC}"
+        Write-Host "  ${script:DIM}Source: $($script:TUI_SOURCE)${script:NC}"
+        Write-Host "  Current: ${script:GREEN}$($script:CLI_VERSION)${script:NC}"
+        
+        if ($tuiVersions.Count -eq 0) {
+            Write-Host "  ${script:YELLOW}(could not load release list)${script:NC}"
+        } else {
+            for ($i = 0; $i -lt $tuiVersions.Count; $i++) {
+                $tag = "[T$i]"
+                $ver = $tuiVersions[$i]
+                if ($ver -eq $script:CLI_VERSION) {
+                    Write-Host "  ${script:BOLD}$tag${script:NC} ${script:CYAN}$ver${script:NC} ${script:GREEN}(installed)${script:NC}"
+                } else {
+                    Write-Host "  ${script:BOLD}$tag${script:NC} ${script:CYAN}$ver${script:NC}"
+                }
+            }
+        }
+        Write-Host ""
+
+        Write-Host "------------------------------------------------------------------"
+        Write-Host "${script:BOLD}Commands:${script:NC}"
+        Write-Host "  ${script:CYAN}update tui <id|version>${script:NC}       - Install TUI (e.g., 'update tui t3')"
+        Write-Host "  ${script:CYAN}update launcher <id|version>${script:NC}  - Update Horizon Launcher (e.g., 'update launcher l0')"
+        Write-Host "  ${script:CYAN}check tui update${script:NC}              - Refresh TUI list"
+        Write-Host "  ${script:CYAN}check launcher update${script:NC}         - Refresh launcher status"
+        Write-Host "  ${script:YELLOW}Exit${script:NC}                          - Return to main menu"
+        Write-Host "------------------------------------------------------------------"
+        Write-Host "${script:BOLD}${script:CYAN}update> ${script:NC}" -NoNewline
+        $cmd = Read-Host
+        if ([string]::IsNullOrEmpty($cmd)) { continue }
+
+        if ($cmd -in 'check tui update', 'check tui', 'check-update-tui') {
+            $tuiLoaded = $false
+        }
+        elseif ($cmd -in 'check launcher update', 'check launcher', 'check-update-launcher') {
+            $launcherLoaded = $false
+        }
+        elseif ($cmd -match '^update tui( (.*))?$') {
+            $target = $Matches[2]
+            if ([string]::IsNullOrEmpty($target)) {
+                Write-Host "${script:YELLOW}Usage: update tui <id|version>${script:NC}"
+                Start-Sleep -Seconds 2; continue
+            }
+
+            $resolved = ""
+            if ($target -match '^[Tt](\d+)$') {
+                $idx = [int]$Matches[1]
+                if ($idx -ge 0 -and $idx -lt $tuiVersions.Count) { $resolved = $tuiVersions[$idx] }
+            } else {
+                if ($tuiVersions -contains $target) { $resolved = $target }
+                elseif ($target -match '^\d+\.\d+\.\d+') { $resolved = $target }
+            }
+
+            if (-not $resolved) {
+                Write-Host "${script:RED}Invalid TUI id/version: '$target'${script:NC}"
+                Start-Sleep -Seconds 2; continue
+            }
+
+            Clear-Screen
+            Install-TuiVersion -Version $resolved
+            Write-Host ""
+            Read-Host "Press Enter to return..." | Out-Null
+            $tuiLoaded = $false
+        }
+        elseif ($cmd -match '^update launcher( (.*))?$') {
+            $target = $Matches[2]
+            if (-not $l0Version) {
+                Write-Host "${script:RED}No launcher version available.${script:NC}"
+                Start-Sleep -Seconds 2; continue
+            }
+
+            $resolved = ""
+            if ([string]::IsNullOrEmpty($target)) { $resolved = $l0Version }
+            elseif ($target -match '^[Ll]0?$') { $resolved = $l0Version }
+            elseif ($target -eq $l0Version) { $resolved = $l0Version }
+            elseif ($target -eq $launcherCurrent) {
+                Write-Host "${script:GREEN}Launcher is already at '$launcherCurrent'.${script:NC}"
+                Start-Sleep -Seconds 2; continue
+            } else {
+                Write-Host "${script:RED}Invalid launcher id/version.${script:NC}"
+                Read-Host "Press Enter..." | Out-Null
+                continue
+            }
+
+            if (-not $launcherAvailable) {
+                Write-Host "${script:GREEN}Launcher is already up to date ($launcherCurrent).${script:NC}"
+                Start-Sleep -Seconds 2; continue
+            }
+
+            Clear-Screen
+            Update-HorizonLauncher -Force
+            Write-Host ""
+            Read-Host "Press Enter to return..." | Out-Null
+            $launcherLoaded = $false
+        }
+        elseif ($cmd -in 'Exit', 'exit', '0') {
+            return
+        }
+        else {
+            Write-Host "${script:RED}Unknown command: '$cmd'${script:NC}"
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
+# ─────────────────────────────────────────────────────────────
+# Rest of script functions (Fetch-AndSelectVersion, Page-CreateInstance, etc.)
+# ─────────────────────────────────────────────────────────────
 function Fetch-AndSelectVersion {
     param([string]$Context = "manage")
 
@@ -1801,7 +2103,9 @@ function Page-MainMenu {
         Write-Host "  ${script:CYAN}3) Servers${script:NC}"
         Write-Host "  ${script:CYAN}4) Skins${script:NC}"
         Write-Host "  ${script:CYAN}5) Versions${script:NC}"
-        Write-Host "  ${script:CYAN}where${script:NC} - Show launcher context"
+        Write-Host "  ${script:CYAN}update${script:NC} - Update Manager (TUI + Launcher)"
+        Write-Host "  ${script:CYAN}logs${script:NC}   - View launcher execution log"
+        Write-Host "  ${script:CYAN}where${script:NC}  - Show launcher context"
         Write-Host "  ${script:YELLOW}Exit${script:NC} - Log out"
         Write-Host "------------------------------------------------------------------"
         Write-Host "${script:BOLD}${script:CYAN}tab> ${script:NC}" -NoNewline
@@ -1818,6 +2122,17 @@ function Page-MainMenu {
                 Read-Host "Press Enter..." | Out-Null
             }
             '^(5|versions|Versions)$'    { Page-Versions }
+            '^(update|checkupdate|CheckUpdate|updates)$' { Page-CheckUpdate }
+            '^(logs|log)$' {
+                Clear-Screen
+                Write-Host "${script:BOLD}${script:PURPLE}  Execution Log Viewer${script:NC}"
+                if (Test-Path -LiteralPath $script:HORIZON_LOG) {
+                    Get-Content -LiteralPath $script:HORIZON_LOG -Raw | Write-Host
+                } else {
+                    Write-Host "Log file not found."
+                }
+                Read-Host "Press Enter..." | Out-Null
+            }
             '^(where|ctx|context)$' {
                 Clear-Screen
                 Write-LauncherContext
@@ -1862,8 +2177,19 @@ function Format-AccountLine {
     if ($Acct.PSObject.Properties.Name -contains 'active') {
         $isActive = ($Acct.active -eq $true) -or ("$($Acct.active)".ToLower() -eq 'true')
     }
-    if ($isActive) { return "$name ${script:GREEN}(active)${script:NC}" }
-    return $name
+    
+    $stateStr = ""
+    if ($Acct.PSObject.Properties.Name -contains 'authentication' -and $Acct.authentication.state) {
+        $state = $Acct.authentication.state
+        if ($state -eq 'needs_refresh') {
+            $stateStr = " ${script:YELLOW}[$state]${script:NC}"
+        } else {
+            $stateStr = " ${script:GREEN}[$state]${script:NC}"
+        }
+    }
+
+    if ($isActive) { return "$name${stateStr} ${script:GREEN}(active)${script:NC}" }
+    return "$name${stateStr}"
 }
 
 function Test-TcpPort {
@@ -1920,6 +2246,8 @@ function Page-Login {
             Write-Host "  ${script:CYAN}[Enter]${script:NC}  - Continue"
             Write-Host "  ${script:CYAN}switch${script:NC}   - Force new login"
             Write-Host "  ${script:CYAN}list${script:NC}     - Refresh"
+            Write-Host "  ${script:CYAN}update${script:NC}   - Update Manager"
+            Write-Host "  ${script:CYAN}logs${script:NC}     - View execution log"
             Write-Host "  ${script:CYAN}where${script:NC}    - Context"
             Write-Host "  ${script:YELLOW}Exit${script:NC}     - Quit"
             Write-Host "${script:BOLD}${script:CYAN}> ${script:NC}" -NoNewline
@@ -1929,8 +2257,8 @@ function Page-Login {
             elseif ($ans -eq 'switch') {
                 Clear-Screen
                 Write-Host "${script:CYAN}Starting sign-in...${script:NC}"
-                Invoke-Hz account sign-in | Out-Null
-                if ($script:LAST_HZ_OUTPUT -match 'Signed in as') {
+                Invoke-HzInteractive account sign-in | Out-Null
+                if ($script:LAST_HZ_OUTPUT -match 'Signed in as' -or $script:LAST_HZ_OUTPUT -match 'Success') {
                     Write-Host "${script:GREEN}Sign-in successful.${script:NC}"
                     Start-Sleep -Milliseconds 800
                 } else {
@@ -1940,6 +2268,16 @@ function Page-Login {
                 return
             }
             elseif ($ans -eq 'list') { continue }
+            elseif ($ans -eq 'update' -or $ans -eq 'checkupdate' -or $ans -eq 'CheckUpdate') {
+                Page-CheckUpdate
+            }
+            elseif ($ans -eq 'logs' -or $ans -eq 'log') {
+                Clear-Screen
+                Write-Host "${script:BOLD}${script:PURPLE}  Execution Log Viewer${script:NC}"
+                if (Test-Path -LiteralPath $script:HORIZON_LOG) { Get-Content -LiteralPath $script:HORIZON_LOG -Raw | Write-Host }
+                else { Write-Host "Log file not found." }
+                Read-Host "Press Enter..." | Out-Null
+            }
             elseif ($ans -eq 'where' -or $ans -eq 'ctx') {
                 Clear-Screen; Write-LauncherContext; Read-Host "Press Enter..." | Out-Null
             }
@@ -1947,9 +2285,9 @@ function Page-Login {
         } else {
             Write-Host "${script:YELLOW}No account signed in.${script:NC}"
             Write-Host "${script:CYAN}Starting sign-in...${script:NC}"
-            Invoke-Hz account sign-in | Out-Null
+            Invoke-HzInteractive account sign-in | Out-Null
 
-            if ($script:LAST_HZ_OUTPUT -match 'Signed in as') {
+            if ($script:LAST_HZ_OUTPUT -match 'Signed in as' -or $script:LAST_HZ_OUTPUT -match 'Success') {
                 Write-Host "${script:GREEN}Sign-in successful.${script:NC}"
                 Start-Sleep -Milliseconds 800
                 return
@@ -1963,8 +2301,16 @@ function Page-Login {
             }
 
             Show-SignInFailureHelp
-            $ans = Read-Host "Press Enter to retry, 'where' for context, or 'Exit'"
+            $ans = Read-Host "Press Enter to retry, 'update' for Update Manager, 'logs' for log, 'where' for context, or 'Exit'"
             if ($ans -in 'Exit','exit','0') { Clear-Screen; exit 0 }
+            if ($ans -eq 'update' -or $ans -eq 'checkupdate' -or $ans -eq 'CheckUpdate') { Page-CheckUpdate }
+            if ($ans -eq 'logs' -or $ans -eq 'log') {
+                Clear-Screen
+                Write-Host "${script:BOLD}${script:PURPLE}  Execution Log Viewer${script:NC}"
+                if (Test-Path -LiteralPath $script:HORIZON_LOG) { Get-Content -LiteralPath $script:HORIZON_LOG -Raw | Write-Host }
+                else { Write-Host "Log file not found." }
+                Read-Host "Press Enter..." | Out-Null
+            }
             if ($ans -eq 'where' -or $ans -eq 'ctx') {
                 Clear-Screen; Write-LauncherContext; Read-Host "Press Enter..." | Out-Null
             }

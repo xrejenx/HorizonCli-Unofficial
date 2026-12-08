@@ -7,7 +7,7 @@ A Horizon Minecraft Launcher, Terminal TUI for Windows and Linux
 Download Horizon Minecraft Launcher Here https://playhorizon.dev/download
 
 ## About
-This script are the TUI for Cli use of Horizon Minecraft Launcher,
+This script is the TUI for Cli use of Horizon Minecraft Launcher,
 It is unofficial project not an Official Project,
 
 

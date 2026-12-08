@@ -627,6 +627,9 @@ function Update-HorizonLauncher {
 
     if ($Force -or $needsForce) {
         Write-Host "${script:CYAN}Running 'horizon-launcher update'...${script:NC}"
+        Write-Host "${script:DIM}  Note: The launcher may print 'Horizon: up to date.' for the game${script:NC}"
+        Write-Host "${script:DIM}  before it starts downloading the new launcher binary.${script:NC}"
+        
         Invoke-Hz update
         if ($LASTEXITCODE -eq 0) {
             Ok "Launcher update finished."
@@ -635,7 +638,7 @@ function Update-HorizonLauncher {
         return
     }
 
-    Write-Host "${script:CYAN}Checking for Horizon launcher update...${script:NC}"
+    Write-Host "${script:CYAN}Checking for Horizon launcher/game update...${script:NC}"
     $checkJson = Invoke-HzSilent update --check --json
     if ([string]::IsNullOrWhiteSpace($checkJson)) {
         Warn "Could not query launcher update status."
@@ -643,23 +646,46 @@ function Update-HorizonLauncher {
     }
 
     $currentVer = ""
-    $remoteVer  = ""
+    $remoteLauncher = ""
+    $currentGame = ""
+    $remoteGame = ""
     try {
         $obj = $checkJson | ConvertFrom-Json -ErrorAction Stop
-        if ($obj.launcher_version) { $currentVer = "$($obj.launcher_version)" }
-        if ($obj.launcher_update)  { $remoteVer = "$($obj.launcher_update)" }
+        if ($obj.launcher_current) { $currentVer = "$($obj.launcher_current)" }
+        if ($obj.launcher)  { $remoteLauncher = "$($obj.launcher)" }
+        if ($obj.game_current) { $currentGame = "$($obj.game_current)" }
+        if ($obj.game)  { $remoteGame = "$($obj.game)" }
     } catch { }
 
-    if ([string]::IsNullOrEmpty($remoteVer) -or $remoteVer -eq 'null') {
-        Ok "Horizon launcher is up-to-date ($currentVer)."
+    if ($remoteLauncher -eq 'null') { $remoteLauncher = "" }
+    if ($remoteGame -eq 'null') { $remoteGame = "" }
+
+    if ([string]::IsNullOrEmpty($remoteLauncher) -and [string]::IsNullOrEmpty($remoteGame)) {
+        Ok "Horizon launcher and game are up-to-date."
         return
     }
 
-    Write-Host "${script:CYAN}Updating Horizon launcher from $currentVer -> $remoteVer...${script:NC}"
+    $updates = @()
+    if ($remoteLauncher) {
+        $c = if ($currentVer) { $currentVer } else { "?" }
+        $updates += "Launcher: $c -> $remoteLauncher"
+    }
+    if ($remoteGame) {
+        $c = if ($currentGame) { $currentGame } else { "?" }
+        $updates += "Game: $c -> $remoteGame"
+    }
+
+    Write-Host "${script:CYAN}Updates available:${script:NC}"
+    foreach ($u in $updates) { Write-Host "  - $u" }
+
+    Write-Host "${script:CYAN}Running 'horizon-launcher update'...${script:NC}"
+    Write-Host "${script:DIM}  Note: The launcher may print 'Horizon: up to date.' for the game${script:NC}"
+    Write-Host "${script:DIM}  before it starts downloading the new launcher binary.${script:NC}"
+    
     Invoke-Hz update
     if ($LASTEXITCODE -eq 0) {
-        Ok "Horizon launcher updated to $remoteVer."
-        $script:LAUNCHER_VERSION = $remoteVer
+        Ok "Launcher update finished."
+        Get-LauncherVersion | Out-Null
     } else {
         Warn "Launcher update exited with code $LASTEXITCODE."
     }
@@ -672,6 +698,8 @@ function Page-CheckUpdate {
     $tuiVersions = @()
     $launcherCurrent = ""
     $launcherAvailable = ""
+    $gameCurrent = ""
+    $gameAvailable = ""
     $tuiLoaded = $false
     $launcherLoaded = $false
 
@@ -683,10 +711,14 @@ function Page-CheckUpdate {
             if ($checkJson) {
                 try {
                     $obj = $checkJson | ConvertFrom-Json -ErrorAction Stop
-                    if ($obj.launcher_version) { $launcherCurrent = "$($obj.launcher_version)" }
-                    if ($obj.launcher_update)  { $launcherAvailable = "$($obj.launcher_update)" }
+                    if ($obj.launcher_current) { $launcherCurrent = "$($obj.launcher_current)" }
+                    if ($obj.launcher)  { $launcherAvailable = "$($obj.launcher)" }
+                    if ($obj.game_current) { $gameCurrent = "$($obj.game_current)" }
+                    if ($obj.game)  { $gameAvailable = "$($obj.game)" }
                 } catch { }
             }
+            if ($launcherAvailable -eq 'null') { $launcherAvailable = "" }
+            if ($gameAvailable -eq 'null') { $gameAvailable = "" }
             if (-not $launcherCurrent) { $launcherCurrent = $script:LAUNCHER_VERSION }
             $launcherLoaded = $true
         }
@@ -709,7 +741,7 @@ function Page-CheckUpdate {
         Write-Host "${script:BOLD}${script:PURPLE}==================================================================${script:NC}"
         Write-Host ""
 
-        Write-Host "${script:BOLD}${script:CYAN}-- Launcher --${script:NC}"
+        Write-Host "${script:BOLD}${script:CYAN}-- Launcher & Game --${script:NC}"
         Write-Host "  ${script:DIM}Source: $($script:LAUNCHER_SOURCE)${script:NC}"
         Write-Host "  ${script:DIM}Mirror: $($script:LAUNCHER_MIRROR)${script:NC}"
         Write-Host "  Current: ${script:GREEN}$launcherCurrent${script:NC}"
@@ -728,6 +760,20 @@ function Page-CheckUpdate {
             Write-Host "  ${script:BOLD}[L0]${script:NC} ${script:CYAN}$l0Version${script:NC}$l0Status"
         } else {
             Write-Host "  ${script:YELLOW}(could not query launcher version)${script:NC}"
+        }
+
+        $g0Version = ""
+        $g0Status = ""
+        if ($gameAvailable) {
+            $g0Version = $gameAvailable
+            $g0Status = " ${script:YELLOW}(update available)${script:NC}"
+        } elseif ($gameCurrent) {
+            $g0Version = $gameCurrent
+            $g0Status = " ${script:GREEN}(installed / up to date)${script:NC}"
+        }
+        
+        if ($g0Version) {
+            Write-Host "  ${script:BOLD}[G0]${script:NC} ${script:CYAN}$g0Version${script:NC}$g0Status"
         }
         Write-Host ""
 
@@ -815,8 +861,8 @@ function Page-CheckUpdate {
                 continue
             }
 
-            if (-not $launcherAvailable) {
-                Write-Host "${script:GREEN}Launcher is already up to date ($launcherCurrent).${script:NC}"
+            if (-not $launcherAvailable -and -not $gameAvailable) {
+                Write-Host "${script:GREEN}Launcher and game are already up to date.${script:NC}"
                 Start-Sleep -Seconds 2; continue
             }
 

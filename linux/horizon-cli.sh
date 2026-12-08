@@ -678,7 +678,7 @@ update_launcher() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Auto-update: Horizon launcher
+# Auto-update: Horizon launcher & game
 # ─────────────────────────────────────────────────────────────
 force_update_launcher() {
     if [[ ! -x "$HORIZON_EXE" ]]; then
@@ -686,8 +686,9 @@ force_update_launcher() {
         return 1
     fi
     echo -e "${CYAN}Running 'horizon-launcher update'..."
-    echo -e "${DIM}  (This installs a newer game build and launcher if one is available."
-    echo -e "   Restart the launcher/CLI afterwards for the new launcher to take effect.)${NC}"
+    echo -e "${DIM}  Note: The launcher may print 'Horizon: up to date.' for the game${NC}"
+    echo -e "${DIM}  before it starts downloading the new launcher binary.${NC}"
+    
     ( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update )
     local rc=$?
     if [[ $rc -eq 0 ]]; then
@@ -712,7 +713,7 @@ update_horizon_launcher() {
         return 0
     fi
 
-    echo -e "${CYAN}Checking for Horizon launcher update...${NC}"
+    echo -e "${CYAN}Checking for Horizon launcher/game update...${NC}"
 
     local check_json
     check_json=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update --check --json 2>/dev/null )
@@ -721,31 +722,35 @@ update_horizon_launcher() {
         return 0
     fi
 
-    local current_ver="" remote_ver=""
+    local current_ver="" remote_launcher="" current_game="" remote_game=""
     if command -v jq >/dev/null 2>&1; then
-        current_ver=$(echo "$check_json" | jq -r '.launcher_version // empty' 2>/dev/null)
-        remote_ver=$(echo "$check_json" | jq -r '.launcher_update // empty' 2>/dev/null)
+        current_ver=$(echo "$check_json" | jq -r '.launcher_current // empty' 2>/dev/null)
+        remote_launcher=$(echo "$check_json" | jq -r '.launcher // empty' 2>/dev/null)
+        current_game=$(echo "$check_json" | jq -r '.game_current // empty' 2>/dev/null)
+        remote_game=$(echo "$check_json" | jq -r '.game // empty' 2>/dev/null)
     else
-        current_ver=$(echo "$check_json" | sed -n 's/.*"launcher_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-        remote_ver=$(echo "$check_json" | sed -n 's/.*"launcher_update"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+        current_ver=$(echo "$check_json" | sed -n 's/.*"launcher_current"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+        remote_launcher=$(echo "$check_json" | sed -n 's/.*"launcher"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+        current_game=$(echo "$check_json" | sed -n 's/.*"game_current"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+        remote_game=$(echo "$check_json" | sed -n 's/.*"game"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
     fi
 
-    if [[ -z "$remote_ver" || "$remote_ver" == "null" ]]; then
-        ok "Horizon launcher is up-to-date (${current_ver:-unknown})."
+    [[ "$remote_launcher" == "null" ]] && remote_launcher=""
+    [[ "$remote_game" == "null" ]] && remote_game=""
+
+    if [[ -z "$remote_launcher" && -z "$remote_game" ]]; then
+        ok "Horizon launcher and game are up-to-date."
         return 0
     fi
 
-    echo -e "${CYAN}Updating Horizon launcher from ${current_ver:-?} to ${remote_ver}...${NC}"
+    local updates=()
+    [[ -n "$remote_launcher" ]] && updates+=("Launcher: ${current_ver:-?} -> $remote_launcher")
+    [[ -n "$remote_game" ]] && updates+=("Game: ${current_game:-?} -> $remote_game")
 
-    ( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update )
-    local rc=$?
-    if [[ $rc -eq 0 ]]; then
-        ok "Horizon launcher updated to ${remote_ver}."
-        LAUNCHER_VERSION="${remote_ver}"
-    else
-        warn "Launcher update command exited with code ${rc}."
-    fi
+    echo -e "${CYAN}Updates available:${NC}"
+    for u in "${updates[@]}"; do echo -e "  - $u"; done
 
+    force_update_launcher
     return 0
 }
 
@@ -777,6 +782,8 @@ page_check_update() {
     local -a tui_versions=()
     local launcher_current=""
     local launcher_available=""
+    local game_current=""
+    local game_available=""
     local tui_loaded=0
     local launcher_loaded=0
 
@@ -786,18 +793,25 @@ page_check_update() {
             echo -e "${CYAN}Querying launcher update status...${NC}"
             launcher_current=""
             launcher_available=""
+            game_current=""
+            game_available=""
             local check_json
             check_json=$( cd "$HORIZON_DIR" && "./$PROGRAM_NAME" update --check --json 2>/dev/null )
             if [[ -n "$check_json" ]]; then
                 if command -v jq >/dev/null 2>&1; then
-                    launcher_current=$(echo "$check_json" | jq -r '.launcher_version // empty' 2>/dev/null)
-                    launcher_available=$(echo "$check_json" | jq -r '.launcher_update // empty' 2>/dev/null)
+                    launcher_current=$(echo "$check_json" | jq -r '.launcher_current // empty' 2>/dev/null)
+                    launcher_available=$(echo "$check_json" | jq -r '.launcher // empty' 2>/dev/null)
+                    game_current=$(echo "$check_json" | jq -r '.game_current // empty' 2>/dev/null)
+                    game_available=$(echo "$check_json" | jq -r '.game // empty' 2>/dev/null)
                 else
-                    launcher_current=$(echo "$check_json" | sed -n 's/.*"launcher_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-                    launcher_available=$(echo "$check_json" | sed -n 's/.*"launcher_update"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+                    launcher_current=$(echo "$check_json" | sed -n 's/.*"launcher_current"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+                    launcher_available=$(echo "$check_json" | sed -n 's/.*"launcher"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+                    game_current=$(echo "$check_json" | sed -n 's/.*"game_current"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+                    game_available=$(echo "$check_json" | sed -n 's/.*"game"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
                 fi
             fi
             [[ "$launcher_available" == "null" ]] && launcher_available=""
+            [[ "$game_available" == "null" ]] && game_available=""
             if [[ -z "$launcher_current" && -n "$LAUNCHER_VERSION" ]]; then
                 launcher_current="$LAUNCHER_VERSION"
             fi
@@ -817,10 +831,11 @@ page_check_update() {
         echo -e "${BOLD}${PURPLE}══════════════════════════════════════════════════════════════════${NC}"
         echo ""
 
-        echo -e "${BOLD}${CYAN}-- Launcher --${NC}"
+        echo -e "${BOLD}${CYAN}-- Launcher & Game --${NC}"
         echo -e "  ${DIM}Source: ${LAUNCHER_SOURCE}${NC}"
         echo -e "  ${DIM}Mirror: ${LAUNCHER_MIRROR}${NC}"
         echo -e "  Current: ${GREEN}${launcher_current:-unknown}${NC}"
+        
         local l0_version="" l0_status=""
         if [[ -n "$launcher_available" ]]; then
             l0_version="$launcher_available"
@@ -834,6 +849,19 @@ page_check_update() {
         else
             echo -e "  ${YELLOW}(could not query launcher version — is it runnable?)${NC}"
         fi
+
+        local g0_version="" g0_status=""
+        if [[ -n "$game_available" ]]; then
+            g0_version="$game_available"
+            g0_status=" ${YELLOW}(update available)${NC}"
+        elif [[ -n "$game_current" ]]; then
+            g0_version="$game_current"
+            g0_status=" ${GREEN}(installed / up to date)${NC}"
+        fi
+        if [[ -n "$g0_version" ]]; then
+            echo -e "  ${BOLD}[G0]${NC} ${CYAN}${g0_version}${NC}${g0_status}"
+        fi
+
         if [[ -n "$launcher_current" ]] && launcher_needs_forced_update; then
             echo -e "  ${YELLOW}Note: Version looks old (pre-0.2.109); --check may be unreliable.${NC}"
             echo -e "  ${YELLOW}      'update launcher l0' will still force-update.${NC}"
@@ -947,8 +975,8 @@ page_check_update() {
                     continue
                 fi
 
-                if [[ -z "$launcher_available" ]]; then
-                    echo -e "${GREEN}Launcher is already up to date (${launcher_current:-$l0_version}).${NC}"
+                if [[ -z "$launcher_available" && -z "$game_available" ]]; then
+                    echo -e "${GREEN}Launcher and game are already up to date.${NC}"
                     sleep 2; continue
                 fi
 
